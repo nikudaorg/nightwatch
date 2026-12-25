@@ -1,0 +1,346 @@
+import Foundation
+import NightWatchCore
+
+final class PolicyTests {
+    let chat = Policy.timed[0].id
+    let signal = "org.whispersystems.signal-desktop"
+    func schedule(_ zone: String = "America/Los_Angeles") -> NightSchedule {
+        var c = Calendar(identifier: .gregorian); c.timeZone = TimeZone(identifier: zone)!
+        return NightSchedule(calendar: c)
+    }
+    func date(_ string: String) -> Date { ISO8601DateFormatter().date(from: string)! }
+    func engine(at now: Date, schedule s: NightSchedule? = nil) -> UsageEngine {
+        let s = s ?? schedule()
+        var ledger = Ledger(resetAt: s.resetAnchor(at: now)); ledger.enabled = true
+        return UsageEngine(ledger: ledger, schedule: s)
+    }
+    func testExactBoundariesAndMidnight() {
+        let s = schedule()
+        expectNil(s.interval(at: date("2026-12-18T00:59:59-08:00")))
+        expectNotNil(s.interval(at: date("2026-12-18T01:00:00-08:00")))
+        expectNotNil(s.interval(at: date("2026-12-18T06:59:59-08:00")))
+        expectNil(s.interval(at: date("2026-12-18T07:00:00-08:00")))
+        expectNil(s.interval(at: date("2026-12-19T00:00:00-08:00")))
+        expectEqual(s.resetAnchor(at: date("2026-12-19T00:30:00-08:00")), date("2026-12-18T01:00:00-08:00"))
+    }
+    func testIndependentForegroundBudgetsAndUnlimitedApps() {
+        let t = date("2026-12-18T02:00:00-08:00")
+        var e = engine(at: t)
+        e.sample(at: t, uptime: 0, activeApp: chat, interactive: true)
+        e.sample(at: t.addingTimeInterval(90), uptime: 90, activeApp: signal, interactive: true)
+        e.sample(at: t.addingTimeInterval(150), uptime: 150, activeApp: "com.spotify.client", interactive: true)
+        e.sample(at: t.addingTimeInterval(450), uptime: 450, activeApp: nil, interactive: true)
+        expectEqual(e.ledger.remaining(chat), 1710, accuracy: 0.001)
+        expectEqual(e.ledger.remaining(signal), 1740, accuracy: 0.001)
+        expectNil(e.ledger.used["com.spotify.client"])
+    }
+    func testNoDaytimeUsageAndClipAtSeven() {
+        let t = date("2026-12-18T06:59:50-08:00")
+        var e = engine(at: t)
+        e.sample(at: t, uptime: 0, activeApp: chat, interactive: true)
+        e.sample(at: t.addingTimeInterval(20), uptime: 20, activeApp: chat, interactive: true)
+        e.sample(at: t.addingTimeInterval(600), uptime: 600, activeApp: chat, interactive: true)
+        expectEqual(e.ledger.remaining(chat), 1790, accuracy: 0.001)
+    }
+    func testSleepLockAndNightEntryDoNotChargeAFKApp() {
+        let t = date("2026-12-18T00:59:59-08:00")
+        var e = engine(at: t)
+        e.sample(at: t, uptime: 0, activeApp: chat, interactive: true)
+        e.breakContinuity() // Controller hides timed apps at the boundary.
+        e.sample(at: t.addingTimeInterval(2), uptime: 2, activeApp: nil, interactive: true)
+        e.sample(at: t.addingTimeInterval(400), uptime: 400, activeApp: nil, interactive: true)
+        expectEqual(e.ledger.remaining(chat), 1800)
+        e.sample(at: t.addingTimeInterval(500), uptime: 500, activeApp: chat, interactive: true)
+        e.sample(at: t.addingTimeInterval(510), uptime: 510, activeApp: chat, interactive: false)
+        e.breakContinuity()
+        e.sample(at: t.addingTimeInterval(3600), uptime: 3600, activeApp: chat, interactive: false)
+        expectEqual(e.ledger.remaining(chat), 1790)
+    }
+    func testExhaustionAndReopeningCannotRefillQuota() {
+        let t = date("2026-12-18T02:00:00-08:00")
+        var e = engine(at: t)
+        e.sample(at: t, uptime: 0, activeApp: chat, interactive: true)
+        e.sample(at: t.addingTimeInterval(1801), uptime: 1801, activeApp: chat, interactive: true)
+        for n in 1...1000 {
+            e.sample(at: t.addingTimeInterval(Double(1801 + n)), uptime: Double(1801 + n), activeApp: chat, interactive: true)
+            expectTrue(e.blocked(chat, at: t.addingTimeInterval(Double(1801 + n))))
+        }
+        expectEqual(e.ledger.remaining(chat), 0)
+        expectFalse(e.blocked("com.mitchellh.ghostty", at: t))
+        expectTrue(e.blocked("com.apple.Safari", at: t))
+        expectTrue(e.blocked("com.apple.Safari", at: date("2026-12-18T07:00:00-08:00")))
+    }
+    func testRemainingWarningsAreDeliveredOnce() {
+        let t = date("2026-12-18T02:00:00-08:00")
+        var e = engine(at: t)
+        e.sample(at: t, uptime: 0, activeApp: chat, interactive: true)
+        var notices: [Int] = []
+        for elapsed in stride(from: 30, through: 1830, by: 30) {
+            notices += e.sample(at: t.addingTimeInterval(Double(elapsed)), uptime: Double(elapsed), activeApp: chat, interactive: true).map(\.minutes)
+        }
+        expectEqual(notices, [15, 10, 5, 1])
+        let restored = e.ledger
+        var restarted = UsageEngine(ledger: restored, schedule: schedule())
+        expectTrue(restarted.sample(at: t.addingTimeInterval(1840), uptime: 0, activeApp: chat, interactive: true).isEmpty)
+        expectEqual(restarted.ledger.remaining(chat), 0)
+    }
+    func testResetOnlyAtOneIncludingRestartBeforeOne() throws {
+        let t = date("2026-12-18T02:00:00-08:00")
+        var e = engine(at: t)
+        e.ledger.used[chat] = 1200
+        let encoded = try JSONEncoder().encode(e.ledger)
+        let restored = try JSONDecoder().decode(Ledger.self, from: encoded)
+        e = UsageEngine(ledger: restored, schedule: schedule())
+        e.resetIfNeeded(at: date("2026-12-19T00:59:59-08:00"))
+        expectEqual(e.ledger.remaining(chat), 600)
+        e.resetIfNeeded(at: date("2026-12-19T01:00:00-08:00"))
+        expectEqual(e.ledger.remaining(chat), 1800)
+        e.ledger.used[chat] = 15
+        e.resetIfNeeded(at: date("2026-12-19T01:00:01-08:00"))
+        expectEqual(e.ledger.remaining(chat), 1785)
+    }
+    func testPreNightRemindersCrossMidnightAndDoNotRepeat() {
+        var e = engine(at: date("2026-12-18T23:59:59-08:00"))
+        for (time, minutes) in [("2026-12-19T00:00:00-08:00", 60), ("2026-12-19T00:30:00-08:00", 30),
+                                ("2026-12-19T00:45:00-08:00", 15), ("2026-12-19T00:55:00-08:00", 5)] {
+            let now = date(time)
+            expectEqual(e.preNightReminders(from: now.addingTimeInterval(-1), to: now).map(\.minutes), [minutes])
+            expectTrue(e.preNightReminders(from: now.addingTimeInterval(-1), to: now).isEmpty)
+        }
+    }
+    func testDSTSpringAndRepeatedAutumnHour() {
+        let s = schedule()
+        let spring = s.interval(at: date("2026-03-08T01:00:00-08:00"))!
+        expectEqual(spring.duration, 5 * 3600)
+        expectEqual(spring.end, date("2026-03-08T07:00:00-07:00"))
+        let first = date("2026-11-01T01:30:00-07:00")
+        let second = date("2026-11-01T01:30:00-08:00")
+        expectEqual(s.interval(at: first)?.start, s.interval(at: second)?.start)
+        expectEqual(s.interval(at: first)?.duration, 7 * 3600)
+        var e = engine(at: first)
+        e.ledger.used[chat] = 100
+        e.resetIfNeeded(at: second)
+        expectEqual(e.ledger.remaining(chat), 1700)
+    }
+    func testClockJumpDoesNotInventUsageOrRefill() {
+        let t = date("2026-12-18T02:00:00-08:00")
+        var e = engine(at: t)
+        e.ledger.used[chat] = 100
+        e.sample(at: t, uptime: 0, activeApp: chat, interactive: true)
+        e.sample(at: t.addingTimeInterval(3600), uptime: 1, activeApp: chat, interactive: true)
+        expectEqual(e.ledger.remaining(chat), 1700)
+        e.resetIfNeeded(at: t.addingTimeInterval(-86400))
+        expectEqual(e.ledger.remaining(chat), 1700)
+    }
+    func testRaycastIsUnlimitedDuringNight() {
+        let t = date("2026-12-18T02:00:00-08:00")
+        let e = engine(at: t)
+        expectTrue(Policy.isUnlimited("com.raycast.macos"))
+        expectFalse(e.blocked("com.raycast.macos", at: t))
+        expectFalse(Policy.isTimed("com.raycast.macos"))
+    }
+    func testFullScreenExitThenVerifiedHide() {
+        var attempt = HideAttempt(at: 0)
+        let first = attempt.step(at: 0, appHidden: false, visibleWindows: true, fullScreenWindows: true)
+        expectTrue(first.exitFullScreen)
+        expectFalse(first.requestHide)
+        expectEqual(first.progress, .pending)
+        let animation = attempt.step(at: 0.5, appHidden: false, visibleWindows: true, fullScreenWindows: true)
+        expectFalse(animation.exitFullScreen)
+        expectFalse(animation.requestHide)
+        let normalWindow = attempt.step(at: 0.8, appHidden: false, visibleWindows: true, fullScreenWindows: false)
+        expectTrue(normalWindow.requestHide)
+        // An acknowledged hidden flag while the fullscreen window is visible is not success.
+        expectEqual(attempt.step(at: 1, appHidden: true, visibleWindows: true, fullScreenWindows: false).progress, .pending)
+        expectEqual(attempt.step(at: 1.1, appHidden: true, visibleWindows: false, fullScreenWindows: false).progress, .pending)
+        expectEqual(attempt.step(at: 1.4, appHidden: true, visibleWindows: false, fullScreenWindows: false).progress, .hidden)
+    }
+    func testFullScreenRetriesDoNotToggleOrExtendDeadline() {
+        var attempt = HideAttempt(at: 100)
+        expectTrue(attempt.step(at: 100, appHidden: false, visibleWindows: true, fullScreenWindows: true).exitFullScreen)
+        let retry = attempt.step(at: 101.5, appHidden: true, visibleWindows: true, fullScreenWindows: true)
+        expectTrue(retry.exitFullScreen)
+        expectTrue(retry.requestHide)
+        for i in 16..<80 {
+            expectEqual(attempt.step(at: 100 + Double(i) / 10, appHidden: true, visibleWindows: true, fullScreenWindows: true).progress, .pending)
+        }
+        expectEqual(attempt.step(at: 108, appHidden: true, visibleWindows: true, fullScreenWindows: true).progress, .failed)
+    }
+    func testReopeningDuringHideConfirmationMustBeHiddenAgain() {
+        var attempt = HideAttempt(at: 0)
+        _ = attempt.step(at: 0, appHidden: false, visibleWindows: true, fullScreenWindows: false)
+        expectEqual(attempt.step(at: 0.1, appHidden: true, visibleWindows: false, fullScreenWindows: false).progress, .pending)
+        let reopened = attempt.step(at: 0.2, appHidden: false, visibleWindows: true, fullScreenWindows: false)
+        expectTrue(reopened.requestHide)
+        expectEqual(reopened.progress, .pending)
+        expectEqual(attempt.step(at: 0.3, appHidden: true, visibleWindows: false, fullScreenWindows: false).progress, .pending)
+        expectEqual(attempt.step(at: 0.6, appHidden: true, visibleWindows: false, fullScreenWindows: false).progress, .hidden)
+    }
+    func testRepeatedReopeningDoesNotDisableWorkingHiding() {
+        var attempt = HideAttempt(at: 0)
+        for i in 0..<200 {
+            let t = Double(i) / 10
+            // Actual hide notifications alternate with activations: hiding works, but
+            // the application is reopened before the stable confirmation interval.
+            let hidden = i % 2 == 1
+            expectEqual(attempt.step(at: t, appHidden: hidden, visibleWindows: !hidden, fullScreenWindows: false).progress, .pending)
+        }
+        // Merely acknowledging hide requests without any observed hiding still fails.
+        expectEqual(attempt.step(at: 28, appHidden: false, visibleWindows: true, fullScreenWindows: false).progress, .failed)
+    }
+    func testMorningWaitsForButtonAfterSeven() {
+        let t = date("2026-12-18T07:00:00-08:00")
+        var e = engine(at: t); e.resetIfNeeded(at: t)
+        expectEqual(e.phase(at: t), .awaitingMorning)
+        expectEqual(e.phase(at: t.addingTimeInterval(3600)), .awaitingMorning)
+        for id in [chat, signal, "com.apple.Safari", "com.raycast.macos", "com.spotify.client"] {
+            expectTrue(e.blocked(id, at: t))
+        }
+        expectFalse(e.blocked("com.apple.finder", at: t))
+        expectFalse(e.blocked("com.mitchellh.ghostty", at: t))
+    }
+    func testMorningStartOpensAfterExactlyFifteenMinutes() {
+        let t = date("2026-12-18T09:00:00-08:00")
+        var e = engine(at: t)
+        expectTrue(e.startMorning(at: t))
+        expectEqual(e.phase(at: t), .morningFocus)
+        expectEqual(e.morningRemaining(at: t.addingTimeInterval(600)), 300)
+        expectFalse(e.startMorning(at: t.addingTimeInterval(600)))
+        expectTrue(e.blocked(chat, at: t.addingTimeInterval(899)))
+        expectFalse(e.blocked(chat, at: t.addingTimeInterval(900)))
+        e.resetIfNeeded(at: t.addingTimeInterval(900))
+        expectEqual(e.phase(at: t.addingTimeInterval(900)), .unrestricted)
+    }
+    func testMorningStartAndSkipCannotBypassNight() {
+        let t = date("2026-12-18T06:59:59-08:00")
+        var e = engine(at: t)
+        expectFalse(e.startMorning(at: t))
+        e.skipMorning(at: t)
+        expectEqual(e.phase(at: t), .night)
+        expectTrue(e.blocked("com.apple.Safari", at: t))
+        expectEqual(e.phase(at: t.addingTimeInterval(1)), .awaitingMorning)
+    }
+    func testMorningSkipOnlyAffectsCurrentCycle() {
+        let t = date("2026-12-18T09:00:00-08:00")
+        var e = engine(at: t); e.ledger.used[chat] = 700
+        e.skipMorning(at: t)
+        expectEqual(e.phase(at: t), .unrestricted)
+        expectTrue(e.ledger.enabled)
+        expectEqual(e.ledger.used[chat], 700)
+        e.resetIfNeeded(at: date("2026-12-19T00:30:00-08:00"))
+        expectEqual(e.phase(at: date("2026-12-19T00:30:00-08:00")), .unrestricted)
+        e.resetIfNeeded(at: date("2026-12-19T01:00:00-08:00"))
+        expectEqual(e.phase(at: date("2026-12-19T01:00:00-08:00")), .night)
+        expectEqual(e.phase(at: date("2026-12-19T07:00:00-08:00")), .awaitingMorning)
+    }
+    func testMorningDeadlineSurvivesRestartAndSleep() throws {
+        let t = date("2026-12-18T09:00:00-08:00")
+        var e = engine(at: t); e.startMorning(at: t)
+        let saved = try JSONEncoder().encode(e.ledger)
+        var restored = UsageEngine(ledger: try JSONDecoder().decode(Ledger.self, from: saved), schedule: schedule())
+        restored.resetIfNeeded(at: t.addingTimeInterval(400))
+        expectEqual(restored.morningRemaining(at: t.addingTimeInterval(400)), 500)
+        restored.resetIfNeeded(at: t.addingTimeInterval(1000))
+        expectEqual(restored.phase(at: t.addingTimeInterval(1000)), .unrestricted)
+    }
+    func testLegacyLedgerMigratesWithoutLosingUsage() throws {
+        let t = date("2026-12-18T09:00:00-08:00")
+        var ledger = Ledger(resetAt: schedule().resetAnchor(at: t)); ledger.enabled = true; ledger.used[chat] = 400
+        let data = try JSONEncoder().encode(ledger)
+        expectFalse(String(decoding: data, as: UTF8.self).contains("morning"))
+        var e = UsageEngine(ledger: try JSONDecoder().decode(Ledger.self, from: data), schedule: schedule())
+        e.resetIfNeeded(at: t)
+        expectEqual(e.ledger.remaining(chat), 1400)
+        expectEqual(e.phase(at: t), .awaitingMorning)
+    }
+    func testPrivateTaskWindowCannotNavigateToOtherSites() throws {
+        let settings = PrivateSettings(morningURL: URL(string: "https://example.org/private-tasks/#/next")!)
+        expectTrue(settings.isValid)
+        expectTrue(settings.permitsNavigation(to: URL(string: "https://example.org/private-tasks/#/today")!))
+        for url in ["https://example.org/another-page/", "https://example.org/private-tasks-extra/", "https://other.example.org/private-tasks/", "https://example.org:444/private-tasks/", "https://name:secret@example.org/private-tasks/", "http://example.org/private-tasks/", "file:///tmp/private-tasks/", "javascript:alert(1)"] {
+            expectFalse(settings.permitsNavigation(to: URL(string: url)!))
+        }
+        expectFalse(PrivateSettings(morningURL: URL(string: "http://example.org/")!).isValid)
+        let decoded = try JSONDecoder().decode(PrivateSettings.self, from: JSONEncoder().encode(settings))
+        expectEqual(decoded, settings)
+        let ledgerData = try JSONEncoder().encode(engine(at: date("2026-12-18T09:00:00-08:00")).ledger)
+        expectFalse(String(decoding: ledgerData, as: UTF8.self).contains("example.org"))
+    }
+    func testAtomicPersistenceAndInvalidData() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = LedgerStore(url: folder.appendingPathComponent("usage.json"))
+        var ledger = Ledger(resetAt: Date()); ledger.enabled = true; ledger.used[chat] = 123.45
+        try store.save(ledger)
+        expectEqual(try store.load(fallback: Ledger(resetAt: Date())), ledger)
+        try Data("{broken".utf8).write(to: store.url)
+        expectThrows(try store.load(fallback: ledger))
+        ledger.used[chat] = -100
+        expectThrows(try store.save(ledger))
+    }
+}
+
+func expectTrue(_ value: Bool, file: StaticString = #file, line: UInt = #line) { precondition(value, "Expected true", file: file, line: line) }
+func expectFalse(_ value: Bool, file: StaticString = #file, line: UInt = #line) { precondition(!value, "Expected false", file: file, line: line) }
+func expectNil<T>(_ value: T?, file: StaticString = #file, line: UInt = #line) { precondition(value == nil, "Expected nil", file: file, line: line) }
+func expectNotNil<T>(_ value: T?, file: StaticString = #file, line: UInt = #line) { precondition(value != nil, "Expected non-nil", file: file, line: line) }
+func expectEqual<T: Equatable>(_ value: @autoclosure () throws -> T, _ expected: T, file: StaticString = #file, line: UInt = #line) {
+    do { let actual = try value(); precondition(actual == expected, "Expected \(expected), got \(actual)", file: file, line: line) }
+    catch { preconditionFailure("Unexpected error: \(error)", file: file, line: line) }
+}
+func expectEqual(_ value: Double, _ expected: Double, accuracy: Double, file: StaticString = #file, line: UInt = #line) {
+    precondition(abs(value - expected) <= accuracy, "Expected \(expected), got \(value)", file: file, line: line)
+}
+func expectThrows<T>(_ body: @autoclosure () throws -> T, file: StaticString = #file, line: UInt = #line) {
+    do { _ = try body() } catch { return }
+    preconditionFailure("Expected error", file: file, line: line)
+}
+
+let suite = PolicyTests()
+suite.testExactBoundariesAndMidnight()
+print("PASS testExactBoundariesAndMidnight")
+suite.testIndependentForegroundBudgetsAndUnlimitedApps()
+print("PASS testIndependentForegroundBudgetsAndUnlimitedApps")
+suite.testNoDaytimeUsageAndClipAtSeven()
+print("PASS testNoDaytimeUsageAndClipAtSeven")
+suite.testSleepLockAndNightEntryDoNotChargeAFKApp()
+print("PASS testSleepLockAndNightEntryDoNotChargeAFKApp")
+suite.testExhaustionAndReopeningCannotRefillQuota()
+print("PASS testExhaustionAndReopeningCannotRefillQuota")
+suite.testRemainingWarningsAreDeliveredOnce()
+print("PASS testRemainingWarningsAreDeliveredOnce")
+try suite.testResetOnlyAtOneIncludingRestartBeforeOne()
+print("PASS testResetOnlyAtOneIncludingRestartBeforeOne")
+suite.testPreNightRemindersCrossMidnightAndDoNotRepeat()
+print("PASS testPreNightRemindersCrossMidnightAndDoNotRepeat")
+suite.testDSTSpringAndRepeatedAutumnHour()
+print("PASS testDSTSpringAndRepeatedAutumnHour")
+suite.testClockJumpDoesNotInventUsageOrRefill()
+print("PASS testClockJumpDoesNotInventUsageOrRefill")
+try suite.testAtomicPersistenceAndInvalidData()
+print("PASS testAtomicPersistenceAndInvalidData")
+suite.testRaycastIsUnlimitedDuringNight()
+print("PASS testRaycastIsUnlimitedDuringNight")
+suite.testFullScreenExitThenVerifiedHide()
+print("PASS testFullScreenExitThenVerifiedHide")
+suite.testFullScreenRetriesDoNotToggleOrExtendDeadline()
+print("PASS testFullScreenRetriesDoNotToggleOrExtendDeadline")
+suite.testReopeningDuringHideConfirmationMustBeHiddenAgain()
+print("PASS testReopeningDuringHideConfirmationMustBeHiddenAgain")
+suite.testRepeatedReopeningDoesNotDisableWorkingHiding()
+print("PASS testRepeatedReopeningDoesNotDisableWorkingHiding")
+suite.testMorningWaitsForButtonAfterSeven()
+print("PASS testMorningWaitsForButtonAfterSeven")
+suite.testMorningStartOpensAfterExactlyFifteenMinutes()
+print("PASS testMorningStartOpensAfterExactlyFifteenMinutes")
+suite.testMorningStartAndSkipCannotBypassNight()
+print("PASS testMorningStartAndSkipCannotBypassNight")
+suite.testMorningSkipOnlyAffectsCurrentCycle()
+print("PASS testMorningSkipOnlyAffectsCurrentCycle")
+try suite.testMorningDeadlineSurvivesRestartAndSleep()
+print("PASS testMorningDeadlineSurvivesRestartAndSleep")
+try suite.testLegacyLedgerMigratesWithoutLosingUsage()
+print("PASS testLegacyLedgerMigratesWithoutLosingUsage")
+try suite.testPrivateTaskWindowCannotNavigateToOtherSites()
+print("PASS testPrivateTaskWindowCannotNavigateToOtherSites")
+print("All 23 core checks passed.")
