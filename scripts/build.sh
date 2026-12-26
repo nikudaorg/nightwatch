@@ -14,7 +14,7 @@ cp scripts/install.sh dist/Install.command
 cp scripts/uninstall.sh dist/Uninstall.command
 cp README.md dist/README.md
 chmod +x "$TASK_APP/Contents/MacOS/NightWatch" dist/Install.command dist/Uninstall.command
-codesign --force --sign - --identifier local.nightwatch.app "$TASK_APP"
+python3 scripts/sign-app.py "$TASK_APP"
 TASK_STAGE="$TASK_ROOT/.build/distribution/NightWatch"
 rm -rf "$TASK_STAGE"
 mkdir -p "$TASK_STAGE"

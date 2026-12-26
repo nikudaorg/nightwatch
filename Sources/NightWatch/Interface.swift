@@ -67,7 +67,7 @@ struct Dashboard: View {
                                     Text(clockText(controller.morningRemaining)).monospacedDigit().font(.title2.weight(.semibold))
                                 }
                             }
-                            Text(controller.accessPhase == .awaitingMorning ? "Нажмите кнопку, чтобы открыть страницу задач в отдельном окне и запустить 15-минутный отсчёт." : "Страница задач открывается внутри NightWatch. По окончании отсчёта все приложения станут доступны автоматически.")
+                            Text(controller.accessPhase == .awaitingMorning ? "Нажмите кнопку, чтобы открыть страницу задач отдельным окном Chrome в вашем профиле и запустить 15-минутный отсчёт." : "Страница задач открыта в вашем Chrome. Остальные окна браузера сворачиваются до окончания отсчёта. Таймер отображается у края экрана.")
                                 .fixedSize(horizontal: false, vertical: true)
                             if let error = controller.morningError { Text(error).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
                             HStack {

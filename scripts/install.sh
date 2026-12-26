@@ -9,6 +9,7 @@ TASK_LOGS="$HOME/Library/Logs/NightWatch"
 if [[ ! -x "$TASK_SOURCE/NightWatch.app/Contents/MacOS/NightWatch" ]]; then
     printf 'Build the app first: ./scripts/build.sh\n' >&2; exit 1
 fi
+codesign --verify --deep --strict "$TASK_SOURCE/NightWatch.app"
 mkdir -p "$HOME/Applications" "$HOME/Library/LaunchAgents" "$TASK_LOGS"
 launchctl bootout "gui/$TASK_UID/local.nightwatch.agent" 2>/dev/null || true
 # Only our own process is stopped during an update. Other apps are never quit.

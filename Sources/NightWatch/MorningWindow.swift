@@ -1,93 +1,183 @@
 import AppKit
-import SwiftUI
-import WebKit
+import ApplicationServices
 import NightWatchCore
 
+/// Uses Chrome's existing profile and login. Only the selected task window is
+/// usable during morning focus; other Chrome windows are minimized, never closed.
 @MainActor
-final class MorningWindow: NSObject, WKNavigationDelegate, WKUIDelegate {
-    private var window: NSWindow?
-    private var webView: WKWebView?
+final class MorningWindow {
+    static let chromeID = "com.google.Chrome"
+    var onError: ((String) -> Void)?
     private var settings: PrivateSettings?
-    private var notice: NSTextField?
-    private var countdown: NSTextField?
-    private var needsReload = false
+    private var taskWindow: AXUIElement?
+    private var gate: ChromeGate?
+    private var handles: [AXUIElement] = []
+    private var attempts: [Int: HideAttempt] = [:]
+    private var reportedFailure = false
+    private var enforcementFailed = false
+    private var accessibilityPreparedPIDs: Set<pid_t> = []
+    private(set) var hasVerifiedTaskWindow = false
 
-    func open(settings: PrivateSettings, remaining: TimeInterval) {
-        guard settings.isValid else { return }
-        if window == nil {
-            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1040, height: 760),
-                             styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
-            w.title = "Утренние задачи — NightWatch"
-            w.minSize = NSSize(width: 640, height: 480)
-            w.isReleasedWhenClosed = false
-            let container = NSView()
-            let header = NSTextField(labelWithString: "")
-            header.font = .monospacedDigitSystemFont(ofSize: 15, weight: .medium)
-            let note = NSTextField(wrappingLabelWithString: "Доступна страница задач. Другие сайты открываются после утреннего этапа.")
-            note.font = .systemFont(ofSize: 12)
-            note.textColor = .secondaryLabelColor
-            let configuration = WKWebViewConfiguration()
-            configuration.websiteDataStore = .default()
-            let web = WKWebView(frame: .zero, configuration: configuration)
-            web.navigationDelegate = self
-            web.uiDelegate = self
-            for view in [header, note, web] { view.translatesAutoresizingMaskIntoConstraints = false; container.addSubview(view) }
-            NSLayoutConstraint.activate([
-                header.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
-                header.topAnchor.constraint(equalTo: container.topAnchor, constant: 12),
-                note.leadingAnchor.constraint(equalTo: header.leadingAnchor),
-                note.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
-                note.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 6),
-                web.topAnchor.constraint(equalTo: note.bottomAnchor, constant: 12),
-                web.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-                web.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-                web.bottomAnchor.constraint(equalTo: container.bottomAnchor)
-            ])
-            w.contentView = container
-            w.center()
-            window = w; webView = web; notice = note; countdown = header
+    var isActive: Bool { settings != nil }
+    static func isChromeApplication(_ id: String) -> Bool { id == chromeID || id.hasPrefix(chromeID + ".app.") }
+
+    @discardableResult
+    func open(settings: PrivateSettings, remaining: TimeInterval) -> Bool {
+        guard settings.isValid,
+              let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Self.chromeID) else {
+            onError?("Google Chrome не найден. Установите Chrome или пропустите утренний этап.")
+            return false
         }
-        if self.settings != settings || webView?.url == nil || needsReload {
-            self.settings = settings
-            needsReload = false
-            webView?.load(URLRequest(url: settings.morningURL))
+        if !enforcementFailed, self.settings == settings, let taskWindow,
+           let app = chromeApplications.first(where: { app in windows(of: app).contains(where: { CFEqual($0, taskWindow) }) }),
+           documentURL(of: taskWindow).map(settings.permitsNavigation) == true {
+            AXUIElementSetAttributeValue(taskWindow, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            AXUIElementPerformAction(taskWindow, kAXRaiseAction as CFString)
+            _ = app.activate(options: [])
+            return true
         }
-        update(remaining: remaining)
-        window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        self.settings = settings
+        taskWindow = nil
+        reportedFailure = false
+        enforcementFailed = false
+        hasVerifiedTaskWindow = false
+        attempts = [:]
+        let existing = allWindows()
+        let baseline = Set(existing.map(identifier))
+        gate = ChromeGate(settings: settings, existingWindowIDs: baseline, at: ProcessInfo.processInfo.systemUptime)
+        // Prepare existing windows before Chrome unhides its new task window.
+        for window in existing { minimize(window, id: identifier(window)) }
+        let process = Process()
+        process.executableURL = appURL.appendingPathComponent("Contents/MacOS/Google Chrome")
+        process.arguments = settings.chromeArguments
+        // Chrome diagnostics may contain the private address.
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() }
+        catch {
+            hide()
+            onError?("Не удалось открыть Chrome. Можно повторить попытку или пропустить утренний этап.")
+            return false
+        }
+        return true
     }
+
+    /// Called on application activation, Space changes and every 100 ms.
+    func enforce() -> Bool {
+        guard settings != nil else { return false }
+        let current = allWindows()
+        let snapshot = current.map { BrowserWindowSnapshot(id: identifier($0), documentURL: documentURL(of: $0)) }
+        guard var gate else { return false }
+        let decision = gate.evaluate(snapshot, at: ProcessInfo.processInfo.systemUptime)
+        hasVerifiedTaskWindow = decision.allowedID != nil && !decision.loading
+        self.gate = gate
+        for window in current {
+            let id = identifier(window)
+            if decision.minimizeIDs.contains(id) { minimize(window, id: id) }
+            if decision.allowedID == id && !decision.loading {
+                if taskWindow == nil || !CFEqual(taskWindow!, window) {
+                    AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                }
+                taskWindow = window
+                attempts[id] = nil
+            }
+        }
+        if decision.allowedID == nil && !decision.loading && !reportedFailure {
+            reportedFailure = true
+            onError?("Окно задач Chrome не найдено или открыта другая страница. Нажмите «Открыть задачи» ещё раз либо пропустите этап.")
+        }
+        return !enforcementFailed && (decision.allowedID != nil || decision.loading)
+    }
+
     func update(remaining: TimeInterval) {
-        countdown?.stringValue = remaining > 0 ? "Все приложения откроются через \(clockText(remaining))" : "Утренний этап завершён · все приложения доступны"
+        if remaining <= 0 { hide() }
     }
-    func hide() { window?.orderOut(nil) }
-    private func rejectNavigation() {
-        notice?.stringValue = "Во время утреннего этапа доступна только страница задач. Пропуск — в окне NightWatch через значок луны."
+    func hide() {
+        // Do not close or quit Chrome. NightWatch resumes its ordinary app policy.
+        settings = nil
+        taskWindow = nil
+        gate = nil
+        handles = []
+        attempts = [:]
+        enforcementFailed = false
+        hasVerifiedTaskWindow = false
+        accessibilityPreparedPIDs = []
     }
-    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
-                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        guard let url = navigationAction.request.url else { decisionHandler(.cancel); return }
-        if navigationAction.targetFrame?.isMainFrame == false && url.absoluteString == "about:blank" { decisionHandler(.allow); return }
-        guard settings?.permitsNavigation(to: url) == true else {
-            rejectNavigation(); decisionHandler(.cancel); return
+    private var chromeApplications: [NSRunningApplication] {
+        NSWorkspace.shared.runningApplications.filter { $0.bundleIdentifier.map(Self.isChromeApplication) == true && $0.activationPolicy != .prohibited }
+    }
+    private func allWindows() -> [AXUIElement] {
+        let apps = chromeApplications
+        accessibilityPreparedPIDs.formIntersection(Set(apps.map(\.processIdentifier)))
+        return apps.flatMap { windows(of: $0) }
+    }
+
+    private func identifier(_ window: AXUIElement) -> Int {
+        if let index = handles.firstIndex(where: { CFEqual($0, window) }) { return index }
+        handles.append(window)
+        return handles.count - 1
+    }
+    private func minimize(_ window: AXUIElement, id: Int) {
+        let minimized = boolean(window, kAXMinimizedAttribute) == true
+        let fullscreen = boolean(window, "AXFullScreen") == true
+        if minimized && !fullscreen && attempts[id] == nil { return }
+        let uptime = ProcessInfo.processInfo.systemUptime
+        var attempt = attempts[id] ?? HideAttempt(at: uptime)
+        let action = attempt.step(at: uptime, appHidden: minimized, visibleWindows: !minimized, fullScreenWindows: fullscreen)
+        attempts[id] = attempt
+        if action.exitFullScreen { AXUIElementSetAttributeValue(window, "AXFullScreen" as CFString, kCFBooleanFalse) }
+        if action.requestHide { AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanTrue) }
+        if action.progress == .hidden { attempts[id] = nil }
+        if action.progress == .failed {
+            enforcementFailed = true
+            if !reportedFailure {
+                reportedFailure = true
+                onError?("Chrome не разрешил свернуть другое окно. Можно пропустить утренний этап через NightWatch.")
+            }
         }
-        if navigationAction.targetFrame == nil {
-            webView.load(URLRequest(url: url)); decisionHandler(.cancel); return
-        }
-        decisionHandler(.allow)
     }
-    func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
-                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
-        if navigationResponse.isForMainFrame,
-           (!navigationResponse.canShowMIMEType || settings?.permitsNavigation(to: navigationResponse.response.url ?? URL(fileURLWithPath: "/")) != true) {
-            rejectNavigation(); decisionHandler(.cancel); return
-        }
-        decisionHandler(.allow)
+    private func boolean(_ element: AXUIElement, _ key: String) -> Bool? { value(element, key) as? Bool }
+    private func value(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
+        var result: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, key as CFString, &result) == .success else { return nil }
+        return result
     }
-    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
-                 for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? { nil }
-    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        // NSError descriptions may contain the private URL. Never log or display them.
-        notice?.stringValue = "Страница не загрузилась. Проверьте соединение и снова нажмите «Открыть задачи» в NightWatch. Утренний этап можно пропустить."
-        needsReload = true
+    private func windows(of app: NSRunningApplication) -> [AXUIElement] {
+        let ax = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(ax, 0.04)
+        if !accessibilityPreparedPIDs.contains(app.processIdentifier) {
+            AXUIElementSetAttributeValue(ax, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+            accessibilityPreparedPIDs.insert(app.processIdentifier)
+        }
+        let result = value(ax, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        for window in result { AXUIElementSetMessagingTimeout(window, 0.04) }
+        return result
+    }
+    private func url(_ value: CFTypeRef?) -> URL? {
+        let result = (value as? URL) ?? (value as? String).flatMap(URL.init(string:))
+        guard let result, result.scheme != nil, result.absoluteString != "about:blank" else { return nil }
+        return result
+    }
+    func diagnosticCounts() -> (running: Bool, windows: Int, readableDocuments: Int) {
+        guard !chromeApplications.isEmpty else { return (false, 0, 0) }
+        let all = allWindows()
+        return (true, all.count, all.filter { documentURL(of: $0) != nil }.count)
+    }
+    private func documentURL(of window: AXUIElement) -> URL? {
+        if let result = url(value(window, kAXDocumentAttribute)) { return result }
+        if let result = url(value(window, kAXURLAttribute)) { return result }
+        // Chromium exposes the page URL on AXWebArea on versions where the window
+        // lacks AXDocument. Bound the traversal so a slow renderer cannot stall UI.
+        var queue: [(AXUIElement, Int)] = [(window, 0)]
+        var index = 0
+        let start = ProcessInfo.processInfo.systemUptime
+        while index < queue.count && index < 150 && ProcessInfo.processInfo.systemUptime - start < 0.08 {
+            let (element, depth) = queue[index]; index += 1
+            if value(element, kAXRoleAttribute) as? String == "AXWebArea", let result = url(value(element, kAXURLAttribute)) { return result }
+            if depth < 7, let children = value(element, kAXChildrenAttribute) as? [AXUIElement] {
+                queue.append(contentsOf: children.prefix(40).map { ($0, depth + 1) })
+            }
+        }
+        return nil
     }
 }

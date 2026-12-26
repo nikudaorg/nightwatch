@@ -92,6 +92,15 @@ if CommandLine.arguments.contains("--accessibility-status") {
     print(AXIsProcessTrusted() ? "Accessibility: granted" : "Accessibility: required")
     exit(0)
 }
+if CommandLine.arguments.contains("--chrome-accessibility-check") {
+    MainActor.assumeIsolated {
+        _ = NSApplication.shared
+        guard AXIsProcessTrusted() else { print("Accessibility: required"); exit(77) }
+        let result = MorningWindow().diagnosticCounts()
+        print("Chrome running: \(result.running); windows: \(result.windows); readable document URLs: \(result.readableDocuments)")
+    }
+    exit(0)
+}
 
 MainActor.assumeIsolated {
     let app = NSApplication.shared

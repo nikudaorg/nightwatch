@@ -10,6 +10,8 @@ struct RuntimeStatus: Encodable {
     let enforcementActive: Bool
     let interactive: Bool
     let privatePageConfigured: Bool
+    let chromeTaskWindowVerified: Bool
+    let morningError: String?
     let safetyError: String?
     let updatedAt: Date
 }

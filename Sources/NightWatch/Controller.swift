@@ -72,6 +72,7 @@ final class Controller: ObservableObject {
     }
     func start() {
         ui = OverlayManager()
+        morningWindow.onError = { [weak self] message in self?.morningError = message }
         if demo {
             if CommandLine.arguments.contains("--demo-morning") {
                 now = Calendar.current.date(bySettingHour: 9, minute: 0, second: 0, of: Date())!
@@ -228,14 +229,23 @@ final class Controller: ObservableObject {
             let pids = Set(running.map(\.processIdentifier))
             nightEntryHides.formIntersection(pids)
             hider.retainApplications(pids)
+            var chromeAllowed: Bool?
             for app in running where !exempt(app) {
                 let appID = app.bundleIdentifier ?? "unknown.\(app.processIdentifier)"
+                if accessPhase == .morningFocus && morningWindow.isActive && MorningWindow.isChromeApplication(appID) {
+                    if chromeAllowed == nil { chromeAllowed = morningWindow.enforce() }
+                    if chromeAllowed == false { hide(app, timedOnEntry: false) }
+                    continue
+                }
                 if engine.blocked(appID, at: date) || nightEntryHides.contains(app.processIdentifier) {
                     hide(app, timedOnEntry: nightEntryHides.contains(app.processIdentifier))
                 }
             }
         }
-        if enabled, interactive, !enteredNight, let id, Policy.isTimed(id),
+        if enabled, interactive, accessPhase == .morningFocus {
+            activeTimedID = nil
+            ui?.showTimer(name: "Утренние задачи", seconds: morningRemaining)
+        } else if enabled, interactive, !enteredNight, let id, Policy.isTimed(id),
            !nightEntryHides.contains(front?.processIdentifier ?? -1),
            front?.isHidden == false, night != nil, engine.ledger.remaining(id) > 0 {
             activeTimedID = id
@@ -298,6 +308,7 @@ final class Controller: ObservableObject {
                                    phase: accessPhase.rawValue, scheduleRequested: engine.ledger.enabled,
                                    accessibilityGranted: accessibilityGranted, enforcementActive: enabled,
                                    interactive: interactive, privatePageConfigured: FileManager.default.fileExists(atPath: privateSettingsURL.path),
+                                   chromeTaskWindowVerified: morningWindow.hasVerifiedTaskWindow, morningError: morningError,
                                    safetyError: safetyError, updatedAt: Date())
         guard let data = try? JSONEncoder().encode(status) else { return }
         try? data.write(to: store.url.deletingLastPathComponent().appendingPathComponent("status.json"), options: .atomic)
@@ -310,10 +321,14 @@ final class Controller: ObservableObject {
             return
         }
         morningError = nil
-        _ = engine.startMorning(at: Date())
+        let started = engine.startMorning(at: Date())
         guard persist() else { return }
+        guard morningWindow.open(settings: settings, remaining: engine.morningRemaining(at: Date())) else {
+            if started { engine.ledger.morning?.unlockAt = nil; _ = persist() }
+            tick()
+            return
+        }
         tick()
-        morningWindow.open(settings: settings, remaining: morningRemaining)
     }
     func skipMorning() {
         guard !isNight, engine.ledger.enabled else { return }

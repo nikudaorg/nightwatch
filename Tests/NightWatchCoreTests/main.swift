@@ -266,6 +266,49 @@ final class PolicyTests {
         let ledgerData = try JSONEncoder().encode(engine(at: date("2026-12-18T09:00:00-08:00")).ledger)
         expectFalse(String(decoding: ledgerData, as: UTF8.self).contains("example.org"))
     }
+    func testChromeUsesExistingProfileWithoutIsolatedStorage() {
+        let url = URL(string: "https://example.org/tasks/#/next")!
+        let current = PrivateSettings(morningURL: url)
+        expectEqual(current.chromeArguments, ["--app=" + url.absoluteString])
+        let selected = PrivateSettings(morningURL: url, chromeProfileDirectory: "Profile 1")
+        expectEqual(selected.chromeArguments, ["--profile-directory=Profile 1", "--app=" + url.absoluteString])
+        for profile in ["../Other", "", "/tmp/profile", "Profile\n1", "--guest"] {
+            let settings = PrivateSettings(morningURL: url, chromeProfileDirectory: profile)
+            expectFalse(settings.isValid)
+        }
+        expectFalse(current.chromeArguments.contains { $0.hasPrefix("--user-data-dir") || $0 == "--incognito" || $0 == "--guest" })
+    }
+    func testChromeOnlyTaskWindowIsAllowed() {
+        let task = URL(string: "https://example.org/tasks/#/next")!
+        let other = URL(string: "https://example.net/")!
+        var gate = ChromeGate(settings: PrivateSettings(morningURL: task), existingWindowIDs: [1], at: 0)
+        let windows = [BrowserWindowSnapshot(id: 1, documentURL: other), BrowserWindowSnapshot(id: 2, documentURL: task), BrowserWindowSnapshot(id: 3, documentURL: task)]
+        let result = gate.evaluate(windows, at: 1)
+        expectEqual(result.allowedID, 2)
+        expectEqual(result.minimizeIDs, [1, 3])
+        // Navigating the selected window elsewhere must not exempt all of Chrome.
+        let changed = gate.evaluate([BrowserWindowSnapshot(id: 1, documentURL: other), BrowserWindowSnapshot(id: 2, documentURL: other)], at: 2)
+        expectNil(changed.allowedID)
+        expectEqual(changed.minimizeIDs, [1, 2])
+    }
+    func testChromeLoadingGraceIsBoundedAndOnlyForOneNewWindow() {
+        let settings = PrivateSettings(morningURL: URL(string: "https://example.org/tasks/")!)
+        var gate = ChromeGate(settings: settings, existingWindowIDs: [1], at: 0)
+        let windows = [1, 2, 3].map { BrowserWindowSnapshot(id: $0, documentURL: nil) }
+        expectEqual(gate.evaluate(windows, at: 1).allowedID, 2)
+        let result = gate.evaluate(windows, at: 2)
+        expectEqual(result.minimizeIDs, [1, 3])
+        let expired = gate.evaluate(windows, at: 10)
+        expectNil(expired.allowedID)
+        expectFalse(expired.loading)
+        expectEqual(expired.minimizeIDs, [1, 2, 3])
+    }
+    func testChromeGateReacquiresClosedTaskWindow() {
+        let url = URL(string: "https://example.org/tasks/")!
+        var gate = ChromeGate(settings: PrivateSettings(morningURL: url), existingWindowIDs: [], at: 0)
+        expectEqual(gate.evaluate([BrowserWindowSnapshot(id: 1, documentURL: url)], at: 1).allowedID, 1)
+        expectEqual(gate.evaluate([BrowserWindowSnapshot(id: 2, documentURL: url)], at: 12).allowedID, 2)
+    }
     func testAtomicPersistenceAndInvalidData() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -343,4 +386,12 @@ try suite.testLegacyLedgerMigratesWithoutLosingUsage()
 print("PASS testLegacyLedgerMigratesWithoutLosingUsage")
 try suite.testPrivateTaskWindowCannotNavigateToOtherSites()
 print("PASS testPrivateTaskWindowCannotNavigateToOtherSites")
-print("All 23 core checks passed.")
+suite.testChromeUsesExistingProfileWithoutIsolatedStorage()
+print("PASS testChromeUsesExistingProfileWithoutIsolatedStorage")
+suite.testChromeOnlyTaskWindowIsAllowed()
+print("PASS testChromeOnlyTaskWindowIsAllowed")
+suite.testChromeLoadingGraceIsBoundedAndOnlyForOneNewWindow()
+print("PASS testChromeLoadingGraceIsBoundedAndOnlyForOneNewWindow")
+suite.testChromeGateReacquiresClosedTaskWindow()
+print("PASS testChromeGateReacquiresClosedTaskWindow")
+print("All 27 core checks passed.")

@@ -19,10 +19,23 @@ public struct MorningState: Codable, Equatable, Sendable {
 /// or credential belongs in source, tests, diagnostics, or the usage ledger.
 public struct PrivateSettings: Codable, Equatable, Sendable {
     public var morningURL: URL
-    public init(morningURL: URL) { self.morningURL = morningURL }
+    public var chromeProfileDirectory: String?
+    public init(morningURL: URL, chromeProfileDirectory: String? = nil) {
+        self.morningURL = morningURL
+        self.chromeProfileDirectory = chromeProfileDirectory
+    }
     public var isValid: Bool {
         morningURL.scheme?.lowercased() == "https" && morningURL.host != nil &&
-        morningURL.user == nil && morningURL.password == nil
+        morningURL.user == nil && morningURL.password == nil &&
+        (chromeProfileDirectory.map { !$0.isEmpty && !$0.hasPrefix("-") &&
+            $0 == $0.trimmingCharacters(in: .whitespacesAndNewlines) && $0.count <= 80 &&
+            $0.unicodeScalars.allSatisfy { CharacterSet.alphanumerics.union(CharacterSet(charactersIn: " _-")).contains($0) } } ?? true)
+    }
+    public var chromeArguments: [String] {
+        guard isValid else { return [] }
+        // Omitting profile-directory delegates profile selection to Chrome itself.
+        // Never use a fresh user-data-dir, Guest, or Incognito: keep the user's session.
+        return (chromeProfileDirectory.map { ["--profile-directory=" + $0] } ?? []) + ["--app=" + morningURL.absoluteString]
     }
     public func permitsNavigation(to destination: URL) -> Bool {
         guard isValid, destination.scheme?.lowercased() == "https",
