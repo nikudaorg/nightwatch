@@ -183,6 +183,17 @@ final class MorningWindow {
         let urls = all.compactMap { documentURL(of: $0) }
         return (true, all.count, urls.count, urls.filter { settings?.permitsNavigation(to: $0) == true }.count)
     }
+    func diagnosticAccess() -> [[String: Any]] {
+        chromeApplications.map { app in
+            let ax = AXUIElementCreateApplication(app.processIdentifier)
+            AXUIElementSetMessagingTimeout(ax, 0.5)
+            var result: CFTypeRef?
+            let error = AXUIElementCopyAttributeValue(ax, kAXWindowsAttribute as CFString, &result)
+            return ["mainApplication": app.bundleIdentifier == Self.chromeID,
+                    "windowReadError": error.rawValue,
+                    "windowsWithLongTimeout": (result as? [AXUIElement])?.count ?? 0]
+        }
+    }
     private func documentURL(of window: AXUIElement) -> URL? {
         if let result = url(value(window, kAXDocumentAttribute)) { return result }
         if let result = url(value(window, kAXURLAttribute)) { return result }

@@ -340,6 +340,7 @@ final class Controller: ObservableObject {
         let summary: [String: Any] = ["trusted": trusted, "running": result.running,
                                       "windows": result.windows, "readableDocuments": result.readableDocuments,
                                       "matchingDocuments": result.matchingDocuments,
+                                      "access": trusted ? morningWindow.diagnosticAccess() : [],
                                       "sourceRevision": Bundle.main.object(forInfoDictionaryKey: "NightWatchSourceRevision") as? String ?? "unknown"]
         guard let data = try? JSONSerialization.data(withJSONObject: summary) else { return }
         try? data.write(to: folder.appendingPathComponent("chrome-diagnostic.json"), options: .atomic)
