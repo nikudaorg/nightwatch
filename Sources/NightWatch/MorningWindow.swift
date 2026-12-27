@@ -12,7 +12,7 @@ final class MorningWindow {
     private var taskWindow: AXUIElement?
     private var gate: ChromeGate?
     private var handles: [AXUIElement] = []
-    private var attempts: [Int: HideAttempt] = [:]
+    private var attempts = HideAttempts<Int>()
     private var health = BrowserHealth()
     private var lastReportedError: String?
     private var enforcementFailed = false
@@ -48,10 +48,23 @@ final class MorningWindow {
         enforcementFailed = false
         restoreSuppressedTask = false
         hasVerifiedTaskWindow = false
-        attempts = [:]
+        attempts = HideAttempts()
         let existing = allWindows()
         let baseline = Set(existing.map(identifier))
         gate = ChromeGate(settings: settings, existingWindowIDs: baseline, at: ProcessInfo.processInfo.systemUptime)
+        // Reuse a task already open in the user's profile, including after a
+        // restart/update. Do not minimize it or launch a duplicate task window.
+        if let existingTask = existing.first(where: { documentURL(of: $0).map(settings.permitsNavigation) == true }) {
+            taskWindow = existingTask
+            _ = enforce()
+            AXUIElementSetAttributeValue(existingTask, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            AXUIElementPerformAction(existingTask, kAXRaiseAction as CFString)
+            if let owner = chromeApplications.first(where: { windows(of: $0).contains(where: { CFEqual($0, existingTask) }) }) {
+                _ = owner.unhide()
+                _ = owner.activate(options: [])
+            }
+            return true
+        }
         // Prepare existing windows before Chrome unhides its new task window.
         for window in existing { minimize(window, id: identifier(window)) }
         let process = Process()
@@ -79,6 +92,7 @@ final class MorningWindow {
         hasVerifiedTaskWindow = decision.allowedID != nil && !decision.loading
         self.gate = gate
         enforcementFailed = false
+        attempts.retain(decision.minimizeIDs)
         for window in current {
             let id = identifier(window)
             if decision.minimizeIDs.contains(id) { minimize(window, id: id) }
@@ -87,20 +101,20 @@ final class MorningWindow {
                     AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
                 }
                 taskWindow = window
-                attempts[id] = nil
+                attempts.cancel(id)
             }
         }
         let issue = health.observe(at: ProcessInfo.processInfo.systemUptime, verified: hasVerifiedTaskWindow,
                                    loading: decision.loading, windowControlFailed: enforcementFailed)
         report(issue?.message)
-        if hasVerifiedTaskWindow && !enforcementFailed && restoreSuppressedTask, let taskWindow {
+        if hasVerifiedTaskWindow && restoreSuppressedTask, let taskWindow {
             AXUIElementSetAttributeValue(taskWindow, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
             if let owner = chromeApplications.first(where: { app in windows(of: app).contains(where: { CFEqual($0, taskWindow) }) }) {
                 _ = owner.unhide()
             }
             restoreSuppressedTask = false
         }
-        return !enforcementFailed && (decision.allowedID != nil || decision.loading)
+        return !decision.shouldHideApplication
     }
 
     func update(remaining: TimeInterval) {
@@ -112,7 +126,7 @@ final class MorningWindow {
         taskWindow = nil
         gate = nil
         handles = []
-        attempts = [:]
+        attempts = HideAttempts()
         enforcementFailed = false
         hasVerifiedTaskWindow = false
         accessibilityPreparedPIDs = []
@@ -121,6 +135,7 @@ final class MorningWindow {
         restoreSuppressedTask = false
     }
     func markSuppressed() { restoreSuppressedTask = true }
+    func breakContinuity() { attempts = HideAttempts() }
     private var chromeApplications: [NSRunningApplication] {
         NSWorkspace.shared.runningApplications.filter { $0.bundleIdentifier.map(Self.isChromeApplication) == true && $0.activationPolicy != .prohibited }
     }
@@ -138,14 +153,14 @@ final class MorningWindow {
     private func minimize(_ window: AXUIElement, id: Int) {
         let minimized = boolean(window, kAXMinimizedAttribute) == true
         let fullscreen = boolean(window, "AXFullScreen") == true
-        if minimized && !fullscreen && attempts[id] == nil { return }
+        if minimized && !fullscreen {
+            attempts.cancel(id)
+            return
+        }
         let uptime = ProcessInfo.processInfo.systemUptime
-        var attempt = attempts[id] ?? HideAttempt(at: uptime)
-        let action = attempt.step(at: uptime, appHidden: minimized, visibleWindows: !minimized, fullScreenWindows: fullscreen)
-        attempts[id] = attempt
+        let action = attempts.step(id, at: uptime, appHidden: minimized, visibleWindows: !minimized, fullScreenWindows: fullscreen)
         if action.exitFullScreen { AXUIElementSetAttributeValue(window, "AXFullScreen" as CFString, kCFBooleanFalse) }
         if action.requestHide { AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanTrue) }
-        if action.progress == .hidden { attempts[id] = nil }
         if action.progress == .failed {
             enforcementFailed = true
         }
@@ -183,15 +198,28 @@ final class MorningWindow {
         let urls = all.compactMap { documentURL(of: $0) }
         return (true, all.count, urls.count, urls.filter { settings?.permitsNavigation(to: $0) == true }.count)
     }
-    func diagnosticAccess() -> [[String: Any]] {
+    func diagnosticAccess(settings: PrivateSettings? = nil) -> [[String: Any]] {
         chromeApplications.map { app in
             let ax = AXUIElementCreateApplication(app.processIdentifier)
             AXUIElementSetMessagingTimeout(ax, 0.5)
             var result: CFTypeRef?
             let error = AXUIElementCopyAttributeValue(ax, kAXWindowsAttribute as CFString, &result)
+            let states = ((result as? [AXUIElement]) ?? []).map { window -> [String: Any] in
+                var minimized: CFTypeRef?
+                let read = AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute as CFString, &minimized)
+                var settable = DarwinBoolean(false)
+                let write = AXUIElementIsAttributeSettable(window, kAXMinimizedAttribute as CFString, &settable)
+                return ["taskDocument": documentURL(of: window).map { settings?.permitsNavigation(to: $0) == true } ?? false,
+                        "minimized": (minimized as? Bool).map { $0 as Any } ?? NSNull(),
+                        "minimizedReadError": read.rawValue,
+                        "fullScreen": boolean(window, "AXFullScreen").map { $0 as Any } ?? NSNull(),
+                        "minimizedSettable": settable.boolValue,
+                        "settableReadError": write.rawValue]
+            }
             return ["mainApplication": app.bundleIdentifier == Self.chromeID,
                     "windowReadError": error.rawValue,
-                    "windowsWithLongTimeout": (result as? [AXUIElement])?.count ?? 0]
+                    "windowsWithLongTimeout": (result as? [AXUIElement])?.count ?? 0,
+                    "windowStates": states]
         }
     }
     private func documentURL(of window: AXUIElement) -> URL? {

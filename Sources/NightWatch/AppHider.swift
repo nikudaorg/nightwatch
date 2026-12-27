@@ -5,18 +5,22 @@ import NightWatchCore
 /// No event taps, input synthesis, process signals, or private window-server APIs.
 @MainActor
 final class AppHider {
-    private var attempts: [pid_t: HideAttempt] = [:]
+    private var attempts = HideAttempts<pid_t>()
 
-    func reset() { attempts = [:] }
+    func reset() { attempts = HideAttempts() }
+    func cancel(_ pid: pid_t) { attempts.cancel(pid) }
     func retainApplications(_ pids: Set<pid_t>) {
-        attempts = attempts.filter { pids.contains($0.key) }
+        attempts.retain(pids)
     }
 
     @discardableResult
     func hide(_ application: NSRunningApplication, visibleOwners: Set<pid_t>, verify: Bool = false) -> HideProgress {
         let pid = application.processIdentifier
-        if application.isTerminated { attempts[pid] = nil; return .hidden }
-        if application.isHidden && !visibleOwners.contains(pid) && attempts[pid] == nil && !verify { return .hidden }
+        if application.isTerminated { attempts.cancel(pid); return .hidden }
+        if application.isHidden && !visibleOwners.contains(pid) && !attempts.contains(pid) && !verify {
+            attempts.cancel(pid)
+            return .hidden
+        }
         let ax = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(ax, 0.05)
         let windows = appWindows(ax)
@@ -28,10 +32,8 @@ final class AppHider {
         }
         let hidden = boolean(ax, kAXHiddenAttribute) ?? application.isHidden
         let uptime = ProcessInfo.processInfo.systemUptime
-        var attempt = attempts[pid] ?? HideAttempt(at: uptime)
-        let decision = attempt.step(at: uptime, appHidden: hidden,
+        let decision = attempts.step(pid, at: uptime, appHidden: hidden,
                                     visibleWindows: visibleOwners.contains(pid), fullScreenWindows: !fullScreen.isEmpty)
-        attempts[pid] = attempt
         if decision.exitFullScreen {
             // Set false explicitly: toggling or pressing Escape could re-enter fullscreen
             // or dismiss an unrelated dialog when retries race with the animation.
@@ -44,7 +46,6 @@ final class AppHider {
             let accepted = AXIsProcessTrusted() && AXUIElementSetAttributeValue(ax, kAXHiddenAttribute as CFString, kCFBooleanTrue) == .success
             if !accepted { _ = application.hide() }
         }
-        if decision.progress != .pending { attempts[pid] = nil }
         return decision.progress
     }
 

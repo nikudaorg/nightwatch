@@ -123,6 +123,9 @@ final class Controller: ObservableObject {
         }
         RunLoop.main.add(t, forMode: .common)
         timer = t
+        // Resume a persisted, already running morning session. Opening a task here
+        // reuses its existing Chrome window and never restarts the saved deadline.
+        if enabled, engine.phase(at: Date()) == .morningFocus { startMorning() }
         tick()
     }
     func enable() {
@@ -136,6 +139,8 @@ final class Controller: ObservableObject {
     func suspend() {
         tick()
         interactive = false
+        hider.reset()
+        morningWindow.breakContinuity()
         engine.breakContinuity()
         _ = persist()
         ui?.hideAll()
@@ -235,20 +240,28 @@ final class Controller: ObservableObject {
             nightEntryHides.formIntersection(pids)
             hider.retainApplications(pids)
             var chromeAllowed: Bool?
+            var restrictedPIDs: Set<pid_t> = []
             for app in running where !exempt(app) {
                 let appID = app.bundleIdentifier ?? "unknown.\(app.processIdentifier)"
                 if accessPhase == .morningFocus && morningWindow.isActive && MorningWindow.isChromeApplication(appID) {
                     if chromeAllowed == nil { chromeAllowed = morningWindow.enforce() }
                     if chromeAllowed == false {
+                        restrictedPIDs.insert(app.processIdentifier)
                         morningWindow.markSuppressed()
                         hide(app, timedOnEntry: false)
+                    } else {
+                        hider.cancel(app.processIdentifier)
                     }
                     continue
                 }
                 if engine.blocked(appID, at: date) || nightEntryHides.contains(app.processIdentifier) {
+                    restrictedPIDs.insert(app.processIdentifier)
                     hide(app, timedOnEntry: nightEntryHides.contains(app.processIdentifier))
+                } else {
+                    hider.cancel(app.processIdentifier)
                 }
             }
+            hider.retainApplications(restrictedPIDs)
         }
         if enabled, interactive, accessPhase == .morningFocus {
             activeTimedID = nil
@@ -340,7 +353,7 @@ final class Controller: ObservableObject {
         let summary: [String: Any] = ["trusted": trusted, "running": result.running,
                                       "windows": result.windows, "readableDocuments": result.readableDocuments,
                                       "matchingDocuments": result.matchingDocuments,
-                                      "access": trusted ? morningWindow.diagnosticAccess() : [],
+                                      "access": trusted ? morningWindow.diagnosticAccess(settings: settings) : [],
                                       "sourceRevision": Bundle.main.object(forInfoDictionaryKey: "NightWatchSourceRevision") as? String ?? "unknown"]
         guard let data = try? JSONSerialization.data(withJSONObject: summary) else { return }
         try? data.write(to: folder.appendingPathComponent("chrome-diagnostic.json"), options: .atomic)

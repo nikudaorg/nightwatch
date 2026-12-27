@@ -9,6 +9,9 @@ public struct BrowserWindowDecision: Equatable, Sendable {
     public let allowedID: Int?
     public let minimizeIDs: Set<Int>
     public let loading: Bool
+    // A failed request for another window must never hide a verified task window.
+    // Report that failure locally while preserving the usable task and schedule.
+    public var shouldHideApplication: Bool { allowedID == nil && !loading }
 }
 
 /// A Chrome process can own many windows and profiles. An app-wide exemption

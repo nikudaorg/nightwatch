@@ -200,6 +200,49 @@ final class PolicyTests {
         expectFalse(e.blocked("com.apple.finder", at: t))
         expectFalse(e.blocked("com.mitchellh.ghostty", at: t))
     }
+    func testAllowedChromeCancelsPreviousHideDeadline() {
+        var attempts = HideAttempts<Int>()
+        _ = attempts.step(1, at: 0, appHidden: false, visibleWindows: true, fullScreenWindows: false)
+        _ = attempts.step(1, at: 0.1, appHidden: true, visibleWindows: false, fullScreenWindows: false)
+        // The task is verified, so Chrome is allowed for several minutes.
+        attempts.cancel(1)
+        let next = attempts.step(1, at: 300, appHidden: false, visibleWindows: true, fullScreenWindows: false)
+        expectEqual(next.progress, .pending)
+        expectTrue(next.requestHide)
+        expectEqual(attempts.step(1, at: 307.9, appHidden: false, visibleWindows: true, fullScreenWindows: false).progress, .pending)
+        expectEqual(attempts.step(1, at: 308, appHidden: false, visibleWindows: true, fullScreenWindows: false).progress, .failed)
+        expectEqual(attempts.step(1, at: 309, appHidden: false, visibleWindows: true, fullScreenWindows: false).progress, .failed)
+    }
+    func testRemovedRestrictionsAndSleepDiscardOnlyTheirAttempts() {
+        var attempts = HideAttempts<Int>()
+        for id in [1, 2] { _ = attempts.step(id, at: 0, appHidden: false, visibleWindows: true, fullScreenWindows: false) }
+        attempts.retain([2])
+        expectEqual(attempts.step(1, at: 300, appHidden: false, visibleWindows: true, fullScreenWindows: false).progress, .pending)
+        expectEqual(attempts.step(2, at: 300, appHidden: false, visibleWindows: true, fullScreenWindows: false).progress, .failed)
+        attempts = HideAttempts()
+        expectEqual(attempts.step(1, at: 3600, appHidden: false, visibleWindows: true, fullScreenWindows: true).progress, .pending)
+    }
+    func testOtherChromeWindowFailurePreservesVerifiedTaskAndSchedule() {
+        let settings = PrivateSettings(morningURL: URL(string: "https://example.org/tasks/")!)
+        var gate = ChromeGate(settings: settings, existingWindowIDs: [1, 2], at: 0)
+        let windows = [BrowserWindowSnapshot(id: 1, documentURL: settings.morningURL),
+                       BrowserWindowSnapshot(id: 2, documentURL: URL(string: "https://example.net/"))]
+        var health = BrowserHealth()
+        let t = date("2026-12-18T09:00:00-08:00")
+        var e = engine(at: t); e.startMorning(at: t)
+        for time in [0.0, 8.1, 300.0, 600.0] {
+            let decision = gate.evaluate(windows, at: time)
+            expectEqual(decision.allowedID, 1)
+            expectEqual(decision.minimizeIDs, [2])
+            expectFalse(decision.shouldHideApplication)
+            expectEqual(health.observe(at: time, verified: true, loading: false, windowControlFailed: true), .windowControlUnavailable)
+            expectTrue(e.ledger.enabled)
+            expectTrue(e.blocked("com.apple.Safari", at: t.addingTimeInterval(time)))
+        }
+        expectNil(health.observe(at: 601, verified: true, loading: false, windowControlFailed: false))
+        let navigated = gate.evaluate([BrowserWindowSnapshot(id: 1, documentURL: URL(string: "https://example.net/"))], at: 602)
+        expectTrue(navigated.shouldHideApplication)
+    }
     func testMorningStartOpensAfterExactlyFifteenMinutes() {
         let t = date("2026-12-18T09:00:00-08:00")
         var e = engine(at: t)
@@ -477,4 +520,10 @@ suite.testChromeRealWindowControlFailureIsNotHiddenByAValidPage()
 print("PASS testChromeRealWindowControlFailureIsNotHiddenByAValidPage")
 suite.testTrayTimerOnlyChangesAtWholeSecondsOrOnAppSwitch()
 print("PASS testTrayTimerOnlyChangesAtWholeSecondsOrOnAppSwitch")
-print("All 33 core checks passed.")
+suite.testAllowedChromeCancelsPreviousHideDeadline()
+print("PASS testAllowedChromeCancelsPreviousHideDeadline")
+suite.testRemovedRestrictionsAndSleepDiscardOnlyTheirAttempts()
+print("PASS testRemovedRestrictionsAndSleepDiscardOnlyTheirAttempts")
+suite.testOtherChromeWindowFailurePreservesVerifiedTaskAndSchedule()
+print("PASS testOtherChromeWindowFailurePreservesVerifiedTaskAndSchedule")
+print("All 36 core checks passed.")

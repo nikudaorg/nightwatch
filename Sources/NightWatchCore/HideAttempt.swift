@@ -8,6 +8,24 @@ public struct HideDecision: Equatable, Sendable {
     public let requestHide: Bool
 }
 
+/// An eight-second deadline belongs to one uninterrupted restriction. An app
+/// becoming allowed, or a window leaving the restricted set, ends that attempt.
+public struct HideAttempts<Key: Hashable> {
+    private var values: [Key: HideAttempt] = [:]
+    public init() {}
+    public func contains(_ key: Key) -> Bool { values[key] != nil }
+    public mutating func cancel(_ key: Key) { values[key] = nil }
+    public mutating func retain(_ keys: Set<Key>) { values = values.filter { keys.contains($0.key) } }
+    public mutating func step(_ key: Key, at uptime: TimeInterval, appHidden: Bool,
+                              visibleWindows: Bool, fullScreenWindows: Bool) -> HideDecision {
+        var attempt = values[key] ?? HideAttempt(at: uptime)
+        let decision = attempt.step(at: uptime, appHidden: appHidden,
+                                    visibleWindows: visibleWindows, fullScreenWindows: fullScreenWindows)
+        values[key] = decision.progress == .hidden ? nil : attempt
+        return decision
+    }
+}
+
 /// Uses observations, never the acknowledgement of a hide request, as proof of success.
 /// The caller supplies monotonic time so clock changes cannot reset a failing attempt.
 public struct HideAttempt: Sendable {
