@@ -7,14 +7,16 @@ import NightWatchCore
 @MainActor
 final class MorningWindow {
     static let chromeID = "com.google.Chrome"
-    var onError: ((String) -> Void)?
+    var onError: ((String?) -> Void)?
     private var settings: PrivateSettings?
     private var taskWindow: AXUIElement?
     private var gate: ChromeGate?
     private var handles: [AXUIElement] = []
     private var attempts: [Int: HideAttempt] = [:]
-    private var reportedFailure = false
+    private var health = BrowserHealth()
+    private var lastReportedError: String?
     private var enforcementFailed = false
+    private var restoreSuppressedTask = false
     private var accessibilityPreparedPIDs: Set<pid_t> = []
     private(set) var hasVerifiedTaskWindow = false
 
@@ -25,7 +27,7 @@ final class MorningWindow {
     func open(settings: PrivateSettings, remaining: TimeInterval) -> Bool {
         guard settings.isValid,
               let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Self.chromeID) else {
-            onError?("Google Chrome не найден. Установите Chrome или пропустите утренний этап.")
+            report("Google Chrome не найден. Установите Chrome или пропустите утренний этап.")
             return false
         }
         if !enforcementFailed, self.settings == settings, let taskWindow,
@@ -33,13 +35,18 @@ final class MorningWindow {
            documentURL(of: taskWindow).map(settings.permitsNavigation) == true {
             AXUIElementSetAttributeValue(taskWindow, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
             AXUIElementPerformAction(taskWindow, kAXRaiseAction as CFString)
+            _ = app.unhide()
             _ = app.activate(options: [])
+            health = BrowserHealth()
+            report(nil)
             return true
         }
         self.settings = settings
         taskWindow = nil
-        reportedFailure = false
+        health = BrowserHealth()
+        report(nil)
         enforcementFailed = false
+        restoreSuppressedTask = false
         hasVerifiedTaskWindow = false
         attempts = [:]
         let existing = allWindows()
@@ -56,7 +63,7 @@ final class MorningWindow {
         do { try process.run() }
         catch {
             hide()
-            onError?("Не удалось открыть Chrome. Можно повторить попытку или пропустить утренний этап.")
+            report("Не удалось открыть Chrome. Можно повторить попытку или пропустить утренний этап.")
             return false
         }
         return true
@@ -71,6 +78,7 @@ final class MorningWindow {
         let decision = gate.evaluate(snapshot, at: ProcessInfo.processInfo.systemUptime)
         hasVerifiedTaskWindow = decision.allowedID != nil && !decision.loading
         self.gate = gate
+        enforcementFailed = false
         for window in current {
             let id = identifier(window)
             if decision.minimizeIDs.contains(id) { minimize(window, id: id) }
@@ -82,9 +90,15 @@ final class MorningWindow {
                 attempts[id] = nil
             }
         }
-        if decision.allowedID == nil && !decision.loading && !reportedFailure {
-            reportedFailure = true
-            onError?("Окно задач Chrome не найдено или открыта другая страница. Нажмите «Открыть задачи» ещё раз либо пропустите этап.")
+        let issue = health.observe(at: ProcessInfo.processInfo.systemUptime, verified: hasVerifiedTaskWindow,
+                                   loading: decision.loading, windowControlFailed: enforcementFailed)
+        report(issue?.message)
+        if hasVerifiedTaskWindow && !enforcementFailed && restoreSuppressedTask, let taskWindow {
+            AXUIElementSetAttributeValue(taskWindow, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            if let owner = chromeApplications.first(where: { app in windows(of: app).contains(where: { CFEqual($0, taskWindow) }) }) {
+                _ = owner.unhide()
+            }
+            restoreSuppressedTask = false
         }
         return !enforcementFailed && (decision.allowedID != nil || decision.loading)
     }
@@ -102,7 +116,11 @@ final class MorningWindow {
         enforcementFailed = false
         hasVerifiedTaskWindow = false
         accessibilityPreparedPIDs = []
+        health = BrowserHealth()
+        report(nil)
+        restoreSuppressedTask = false
     }
+    func markSuppressed() { restoreSuppressedTask = true }
     private var chromeApplications: [NSRunningApplication] {
         NSWorkspace.shared.runningApplications.filter { $0.bundleIdentifier.map(Self.isChromeApplication) == true && $0.activationPolicy != .prohibited }
     }
@@ -130,11 +148,12 @@ final class MorningWindow {
         if action.progress == .hidden { attempts[id] = nil }
         if action.progress == .failed {
             enforcementFailed = true
-            if !reportedFailure {
-                reportedFailure = true
-                onError?("Chrome не разрешил свернуть другое окно. Можно пропустить утренний этап через NightWatch.")
-            }
         }
+    }
+    private func report(_ message: String?) {
+        guard lastReportedError != message else { return }
+        lastReportedError = message
+        onError?(message)
     }
     private func boolean(_ element: AXUIElement, _ key: String) -> Bool? { value(element, key) as? Bool }
     private func value(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
@@ -158,10 +177,11 @@ final class MorningWindow {
         guard let result, result.scheme != nil, result.absoluteString != "about:blank" else { return nil }
         return result
     }
-    func diagnosticCounts() -> (running: Bool, windows: Int, readableDocuments: Int) {
-        guard !chromeApplications.isEmpty else { return (false, 0, 0) }
+    func diagnosticCounts(settings: PrivateSettings? = nil) -> (running: Bool, windows: Int, readableDocuments: Int, matchingDocuments: Int) {
+        guard !chromeApplications.isEmpty else { return (false, 0, 0, 0) }
         let all = allWindows()
-        return (true, all.count, all.filter { documentURL(of: $0) != nil }.count)
+        let urls = all.compactMap { documentURL(of: $0) }
+        return (true, all.count, urls.count, urls.filter { settings?.permitsNavigation(to: $0) == true }.count)
     }
     private func documentURL(of window: AXUIElement) -> URL? {
         if let result = url(value(window, kAXDocumentAttribute)) { return result }

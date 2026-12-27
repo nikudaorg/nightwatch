@@ -193,9 +193,10 @@ final class PolicyTests {
         var e = engine(at: t); e.resetIfNeeded(at: t)
         expectEqual(e.phase(at: t), .awaitingMorning)
         expectEqual(e.phase(at: t.addingTimeInterval(3600)), .awaitingMorning)
-        for id in [chat, signal, "com.apple.Safari", "com.raycast.macos", "com.spotify.client"] {
+        for id in ["com.apple.Safari", "com.google.Chrome", "com.apple.Notes"] {
             expectTrue(e.blocked(id, at: t))
         }
+        for rule in Policy.unlimited + Policy.timed { expectFalse(e.blocked(rule.id, at: t)) }
         expectFalse(e.blocked("com.apple.finder", at: t))
         expectFalse(e.blocked("com.mitchellh.ghostty", at: t))
     }
@@ -206,8 +207,8 @@ final class PolicyTests {
         expectEqual(e.phase(at: t), .morningFocus)
         expectEqual(e.morningRemaining(at: t.addingTimeInterval(600)), 300)
         expectFalse(e.startMorning(at: t.addingTimeInterval(600)))
-        expectTrue(e.blocked(chat, at: t.addingTimeInterval(899)))
-        expectFalse(e.blocked(chat, at: t.addingTimeInterval(900)))
+        expectTrue(e.blocked("com.apple.Safari", at: t.addingTimeInterval(899)))
+        expectFalse(e.blocked("com.apple.Safari", at: t.addingTimeInterval(900)))
         e.resetIfNeeded(at: t.addingTimeInterval(900))
         expectEqual(e.phase(at: t.addingTimeInterval(900)), .unrestricted)
     }
@@ -309,6 +310,76 @@ final class PolicyTests {
         expectEqual(gate.evaluate([BrowserWindowSnapshot(id: 1, documentURL: url)], at: 1).allowedID, 1)
         expectEqual(gate.evaluate([BrowserWindowSnapshot(id: 2, documentURL: url)], at: 12).allowedID, 2)
     }
+    func testMorningNightExceptionsRemainUnlimitedEvenAfterQuotaExhaustion() {
+        let t = date("2026-12-18T09:00:00-08:00")
+        var e = engine(at: t)
+        for rule in Policy.timed { e.ledger.used[rule.id] = Policy.allowance }
+        e.resetIfNeeded(at: t)
+        for rule in Policy.unlimited + Policy.timed { expectFalse(e.blocked(rule.id, at: t)) }
+        expectTrue(e.startMorning(at: t))
+        for rule in Policy.unlimited + Policy.timed { expectFalse(e.blocked(rule.id, at: t.addingTimeInterval(60))) }
+        let before = e.ledger.used
+        e.sample(at: t, uptime: 0, activeApp: chat, interactive: true)
+        e.sample(at: t.addingTimeInterval(600), uptime: 600, activeApp: signal, interactive: true)
+        expectEqual(e.ledger.used, before)
+        expectTrue(e.blocked("com.google.Chrome", at: t.addingTimeInterval(600)))
+        expectTrue(e.blocked("com.apple.Safari", at: t.addingTimeInterval(600)))
+    }
+    func testMorningAccessDoesNotDisableTheFollowingNightQuota() {
+        let t = date("2026-12-18T09:00:00-08:00")
+        var e = engine(at: t)
+        e.skipMorning(at: t)
+        let night = date("2026-12-19T01:00:00-08:00")
+        e.sample(at: night, uptime: 0, activeApp: chat, interactive: true)
+        e.sample(at: night.addingTimeInterval(1800), uptime: 1800, activeApp: chat, interactive: true)
+        expectTrue(e.blocked(chat, at: night.addingTimeInterval(1800)))
+        expectFalse(e.blocked("com.spotify.client", at: night))
+        let morning = date("2026-12-19T07:00:00-08:00")
+        expectFalse(e.blocked(chat, at: morning))
+        expectEqual(e.ledger.remaining(chat), 0)
+    }
+    func testLateChromeWindowClearsEarlierError() {
+        let settings = PrivateSettings(morningURL: URL(string: "https://example.org/tasks/")!)
+        var gate = ChromeGate(settings: settings, existingWindowIDs: [], at: 0)
+        var health = BrowserHealth()
+        for time in [11.0, 13.1] {
+            let decision = gate.evaluate([], at: time)
+            health.observe(at: time, verified: decision.allowedID != nil && !decision.loading,
+                           loading: decision.loading, windowControlFailed: false)
+        }
+        expectEqual(health.issue, .taskWindowUnavailable)
+        let ready = gate.evaluate([BrowserWindowSnapshot(id: 7, documentURL: settings.morningURL)], at: 14)
+        expectEqual(ready.allowedID, 7)
+        expectNil(health.observe(at: 14, verified: true, loading: ready.loading, windowControlFailed: false))
+    }
+    func testChromeTransientReadDoesNotDisplayOrLatchAnError() {
+        var health = BrowserHealth()
+        expectNil(health.observe(at: 0, verified: true, loading: false, windowControlFailed: false))
+        expectNil(health.observe(at: 1, verified: false, loading: false, windowControlFailed: false))
+        expectNil(health.observe(at: 2.9, verified: false, loading: false, windowControlFailed: false))
+        expectNil(health.observe(at: 3, verified: true, loading: false, windowControlFailed: false))
+        expectNil(health.observe(at: 4, verified: false, loading: false, windowControlFailed: false))
+        expectNil(health.observe(at: 5.9, verified: false, loading: false, windowControlFailed: false))
+        expectEqual(health.observe(at: 6.1, verified: false, loading: false, windowControlFailed: false), .taskWindowUnavailable)
+        expectNil(health.observe(at: 7, verified: true, loading: false, windowControlFailed: false))
+    }
+    func testChromeRealWindowControlFailureIsNotHiddenByAValidPage() {
+        var health = BrowserHealth()
+        expectEqual(health.observe(at: 0, verified: true, loading: false, windowControlFailed: true), .windowControlUnavailable)
+        expectEqual(health.observe(at: 1, verified: true, loading: false, windowControlFailed: true), .windowControlUnavailable)
+        expectNil(health.observe(at: 2, verified: true, loading: false, windowControlFailed: false))
+    }
+    func testTrayTimerOnlyChangesAtWholeSecondsOrOnAppSwitch() {
+        let a = TrayTimer(name: "ChatGPT", remaining: 899.9)
+        let b = TrayTimer(name: "ChatGPT", remaining: 899.1)
+        expectEqual(a, b)
+        expectEqual(a.title, " 15:00")
+        expectEqual(TrayTimer(name: "ChatGPT", remaining: 899).clock, "14:59")
+        expectFalse(a == TrayTimer(name: "Signal", remaining: 899.9))
+        expectTrue(a.tooltip.contains("ChatGPT"))
+        expectEqual(TrayTimer(name: "Test", remaining: -1).clock, "00:00")
+        expectEqual(TrayTimer(name: "Test", remaining: .nan).seconds, 0)
+    }
     func testAtomicPersistenceAndInvalidData() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -394,4 +465,16 @@ suite.testChromeLoadingGraceIsBoundedAndOnlyForOneNewWindow()
 print("PASS testChromeLoadingGraceIsBoundedAndOnlyForOneNewWindow")
 suite.testChromeGateReacquiresClosedTaskWindow()
 print("PASS testChromeGateReacquiresClosedTaskWindow")
-print("All 27 core checks passed.")
+suite.testMorningNightExceptionsRemainUnlimitedEvenAfterQuotaExhaustion()
+print("PASS testMorningNightExceptionsRemainUnlimitedEvenAfterQuotaExhaustion")
+suite.testMorningAccessDoesNotDisableTheFollowingNightQuota()
+print("PASS testMorningAccessDoesNotDisableTheFollowingNightQuota")
+suite.testLateChromeWindowClearsEarlierError()
+print("PASS testLateChromeWindowClearsEarlierError")
+suite.testChromeTransientReadDoesNotDisplayOrLatchAnError()
+print("PASS testChromeTransientReadDoesNotDisplayOrLatchAnError")
+suite.testChromeRealWindowControlFailureIsNotHiddenByAValidPage()
+print("PASS testChromeRealWindowControlFailureIsNotHiddenByAValidPage")
+suite.testTrayTimerOnlyChangesAtWholeSecondsOrOnAppSwitch()
+print("PASS testTrayTimerOnlyChangesAtWholeSecondsOrOnAppSwitch")
+print("All 33 core checks passed.")

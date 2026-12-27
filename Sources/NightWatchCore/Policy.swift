@@ -21,8 +21,8 @@ public enum Policy {
     ]
     public static func isTimed(_ id: String) -> Bool { timed.contains { $0.id == id } }
     public static func isUnlimited(_ id: String) -> Bool { unlimited.contains { $0.id == id } }
-    public static func isMorningRecovery(_ id: String) -> Bool {
-        id == "com.apple.finder" || id == "com.mitchellh.ghostty"
+    public static func isMorningAllowed(_ id: String) -> Bool {
+        isUnlimited(id) || isTimed(id)
     }
 }
 
@@ -163,7 +163,7 @@ public struct UsageEngine: Sendable {
         guard ledger.enabled else { return false }
         switch phase(at: now) {
         case .unrestricted: return false
-        case .awaitingMorning, .morningFocus: return !Policy.isMorningRecovery(id)
+        case .awaitingMorning, .morningFocus: return !Policy.isMorningAllowed(id)
         case .night: break
         }
         if Policy.isUnlimited(id) { return false }

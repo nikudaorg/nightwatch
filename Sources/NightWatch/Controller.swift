@@ -14,6 +14,7 @@ final class Controller: ObservableObject {
     @Published var now = Date()
     @Published var accessPhase: AccessPhase = .unrestricted
     @Published var morningError: String?
+    @Published private(set) var trayTimer: TrayTimer?
     let store: LedgerStore
     var engine: UsageEngine
     let demo: Bool
@@ -57,6 +58,7 @@ final class Controller: ObservableObject {
     }
     var enabled: Bool { engine.ledger.enabled && accessibilityGranted && safetyError == nil && !demo }
     var morningRemaining: TimeInterval { engine.morningRemaining(at: now) }
+    var isMorning: Bool { accessPhase == .awaitingMorning || accessPhase == .morningFocus }
     var statusTitle: String {
         guard enabled else { return "Не включено" }
         switch accessPhase {
@@ -81,7 +83,8 @@ final class Controller: ObservableObject {
                 engine.ledger.morning = MorningState(cycleAt: engine.ledger.resetAt)
                 _ = engine.startMorning(at: now.addingTimeInterval(-120))
                 accessPhase = .morningFocus
-            } else { ui?.showTimer(name: "ChatGPT", seconds: 17 * 60 + 42) }
+                setTrayTimer(name: "Утренние задачи", remaining: morningRemaining)
+            } else { setTrayTimer(name: "ChatGPT", remaining: 17 * 60 + 42) }
             return
         }
         _ = persist()
@@ -136,6 +139,7 @@ final class Controller: ObservableObject {
         engine.breakContinuity()
         _ = persist()
         ui?.hideAll()
+        trayTimer = nil
     }
     func resume() {
         interactive = true
@@ -154,6 +158,7 @@ final class Controller: ObservableObject {
         safetyError = message
         engine.breakContinuity()
         ui?.hideAll()
+        trayTimer = nil
         ui?.showReminder(title: "Расписание приостановлено", message: message, urgent: true)
         revision += 1
     }
@@ -234,7 +239,10 @@ final class Controller: ObservableObject {
                 let appID = app.bundleIdentifier ?? "unknown.\(app.processIdentifier)"
                 if accessPhase == .morningFocus && morningWindow.isActive && MorningWindow.isChromeApplication(appID) {
                     if chromeAllowed == nil { chromeAllowed = morningWindow.enforce() }
-                    if chromeAllowed == false { hide(app, timedOnEntry: false) }
+                    if chromeAllowed == false {
+                        morningWindow.markSuppressed()
+                        hide(app, timedOnEntry: false)
+                    }
                     continue
                 }
                 if engine.blocked(appID, at: date) || nightEntryHides.contains(app.processIdentifier) {
@@ -244,13 +252,13 @@ final class Controller: ObservableObject {
         }
         if enabled, interactive, accessPhase == .morningFocus {
             activeTimedID = nil
-            ui?.showTimer(name: "Утренние задачи", seconds: morningRemaining)
+            setTrayTimer(name: "Утренние задачи", remaining: morningRemaining)
         } else if enabled, interactive, !enteredNight, let id, Policy.isTimed(id),
            !nightEntryHides.contains(front?.processIdentifier ?? -1),
            front?.isHidden == false, night != nil, engine.ledger.remaining(id) > 0 {
             activeTimedID = id
-            ui?.showTimer(name: Policy.timed.first { $0.id == id }!.name, seconds: engine.ledger.remaining(id))
-        } else { activeTimedID = nil; ui?.hideTimer() }
+            setTrayTimer(name: Policy.timed.first { $0.id == id }!.name, remaining: engine.ledger.remaining(id))
+        } else { activeTimedID = nil; trayTimer = nil }
         if enabled && date.timeIntervalSince(lastSave) >= 1 { _ = persist() }
         morningWindow.update(remaining: morningRemaining)
         if enteringMorning && interactive { onShowDashboard?() }
@@ -300,18 +308,41 @@ final class Controller: ObservableObject {
     }
     func revealData() { NSWorkspace.shared.activateFileViewerSelecting([store.url]) }
     var onShowDashboard: (() -> Void)?
+    private func setTrayTimer(name: String, remaining: TimeInterval) {
+        let value = TrayTimer(name: name, remaining: remaining)
+        if trayTimer != value { trayTimer = value }
+    }
     private func writeRuntimeStatus() {
         guard !demo, Date().timeIntervalSince(lastStatusWrite) >= 5 else { return }
         lastStatusWrite = Date()
+        runRequestedChromeDiagnostic()
         let status = RuntimeStatus(version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown",
                                    sourceRevision: Bundle.main.object(forInfoDictionaryKey: "NightWatchSourceRevision") as? String ?? "unknown",
                                    phase: accessPhase.rawValue, scheduleRequested: engine.ledger.enabled,
                                    accessibilityGranted: accessibilityGranted, enforcementActive: enabled,
                                    interactive: interactive, privatePageConfigured: FileManager.default.fileExists(atPath: privateSettingsURL.path),
                                    chromeTaskWindowVerified: morningWindow.hasVerifiedTaskWindow, morningError: morningError,
+                                   timerLocation: "menuBar", trayTimerActive: trayTimer != nil,
                                    safetyError: safetyError, updatedAt: Date())
         guard let data = try? JSONEncoder().encode(status) else { return }
         try? data.write(to: store.url.deletingLastPathComponent().appendingPathComponent("status.json"), options: .atomic)
+    }
+    private func runRequestedChromeDiagnostic() {
+        let folder = store.url.deletingLastPathComponent()
+        let request = folder.appendingPathComponent("chrome-check.request")
+        guard FileManager.default.fileExists(atPath: request.path) else { return }
+        try? FileManager.default.removeItem(at: request)
+        let settings = (try? Data(contentsOf: privateSettingsURL)).flatMap { try? JSONDecoder().decode(PrivateSettings.self, from: $0) }
+        let trusted = AXIsProcessTrusted()
+        let result = trusted ? morningWindow.diagnosticCounts(settings: settings) : (running: false, windows: 0, readableDocuments: 0, matchingDocuments: 0)
+        // Runs in the actual LaunchAgent process, whose TCC identity can differ
+        // from a diagnostic binary launched by a terminal/automation parent.
+        let summary: [String: Any] = ["trusted": trusted, "running": result.running,
+                                      "windows": result.windows, "readableDocuments": result.readableDocuments,
+                                      "matchingDocuments": result.matchingDocuments,
+                                      "sourceRevision": Bundle.main.object(forInfoDictionaryKey: "NightWatchSourceRevision") as? String ?? "unknown"]
+        guard let data = try? JSONSerialization.data(withJSONObject: summary) else { return }
+        try? data.write(to: folder.appendingPathComponent("chrome-diagnostic.json"), options: .atomic)
     }
     func startMorning() {
         guard enabled, !isNight else { return }
@@ -333,6 +364,7 @@ final class Controller: ObservableObject {
     func skipMorning() {
         guard !isNight, engine.ledger.enabled else { return }
         engine.skipMorning(at: Date())
+        morningError = nil
         guard persist() else { return }
         engine.breakContinuity()
         hider.reset()

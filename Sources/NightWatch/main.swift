@@ -2,12 +2,15 @@ import AppKit
 import SwiftUI
 import Carbon
 import ApplicationServices
+import Combine
+import NightWatchCore
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var controller: Controller!
     var window: NSWindow!
     var status: NSStatusItem!
+    private var timerSubscription: AnyCancellable?
     let demo = CommandLine.arguments.contains("--demo")
     let selfCheck = CommandLine.arguments.contains("--self-check")
 
@@ -35,21 +38,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.center()
-        status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         status.button?.image = NSImage(systemSymbolName: "moon.zzz", accessibilityDescription: "NightWatch")
+        status.button?.imagePosition = .imageLeading
+        status.button?.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         status.button?.target = self
         status.button?.action = #selector(showWindow)
+        timerSubscription = controller.$trayTimer.removeDuplicates().sink { [weak self] timer in
+            self?.updateStatusItem(timer)
+        }
         if !selfCheck { controller.start() }
         if (!controller.enabled || demo) && !selfCheck { showWindow() }
         if selfCheck {
             DispatchQueue.main.async { [self] in
                 // Exercise the actual termination delegate without changing real saved state.
+                controller.start() // Isolated demo controller; starts no enforcement.
+                precondition(status.button?.title == " 17:42")
+                precondition(status.button?.toolTip?.contains("ChatGPT") == true)
+                controller.suspend()
+                precondition(status.button?.title == "")
                 precondition(applicationShouldTerminate(NSApp) == .terminateCancel)
                 precondition(!windowShouldClose(window))
                 precondition(!window.isVisible)
                 controller.shuttingDown = true
                 precondition(applicationShouldTerminate(NSApp) == .terminateNow)
-                print("PASS ordinary Quit refused; window closure keeps app alive; system shutdown allowed.")
+                print("PASS menu-bar timer updates and clears; ordinary Quit refused; window closure keeps app alive; system shutdown allowed.")
                 NSApp.terminate(nil)
             }
         }
@@ -64,6 +77,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 if self?.demo == true { NSApp.terminate(nil) }
             }
         }
+    }
+    private func updateStatusItem(_ timer: TrayTimer?) {
+        status.button?.title = timer?.title ?? ""
+        status.button?.toolTip = timer?.tooltip ?? "NightWatch"
+        status.button?.setAccessibilityLabel(timer?.tooltip ?? "NightWatch")
     }
     @objc func showWindow() {
         window.makeKeyAndOrderFront(nil)

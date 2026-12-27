@@ -35,7 +35,7 @@ struct Dashboard: View {
                     GroupBox {
                         VStack(alignment: .leading, spacing: 12) {
                             Text("Ночью — меньше приложений").font(.title3.weight(.semibold))
-                            Text("Ночью приложения скрываются с сохранением документов. После 07:00 сначала доступна страница задач; остальные приложения откроются через 15 минут после нажатия кнопки.")
+                            Text("Ночью приложения скрываются с сохранением документов. Утром ночные исключения и приложения с лимитом доступны без ограничений; остальные откроются после 15 минут задач.")
                             if !controller.autostartInstalled {
                                 Label("Для автозапуска сначала запустите Install.command из комплекта.", systemImage: "info.circle")
                                     .foregroundStyle(.secondary)
@@ -54,7 +54,7 @@ struct Dashboard: View {
                         }.padding(6).frame(maxWidth: .infinity, alignment: .leading)
                     }
                 } else {
-                    Text(controller.isNight ? "Открывайте приложения с лимитом, когда они нужны. Время идёт только на переднем плане." : (controller.accessPhase == .unrestricted ? "Все приложения доступны. Следующий ночной режим начнётся в 01:00." : "Остальные приложения остаются скрытыми до завершения утреннего этапа. Finder, Ghostty и системные настройки доступны для восстановления."))
+                    Text(controller.isNight ? "Открывайте приложения с лимитом, когда они нужны. Время идёт только на переднем плане." : (controller.accessPhase == .unrestricted ? "Все приложения доступны. Следующий ночной режим начнётся в 01:00." : "Ночные разрешённые приложения и приложения с лимитом утром доступны без ограничений. Остальные приложения откроются после утреннего этапа."))
                         .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 if controller.accessPhase == .awaitingMorning || controller.accessPhase == .morningFocus {
@@ -64,10 +64,10 @@ struct Dashboard: View {
                                 Text(controller.accessPhase == .awaitingMorning ? "Сначала — задачи на сегодня" : "15 минут на задачи").font(.title3.weight(.semibold))
                                 Spacer()
                                 if controller.accessPhase == .morningFocus {
-                                    Text(clockText(controller.morningRemaining)).monospacedDigit().font(.title2.weight(.semibold))
+                                    Text(clockText(controller.morningRemaining)).monospacedDigit().font(.callout).foregroundStyle(.secondary)
                                 }
                             }
-                            Text(controller.accessPhase == .awaitingMorning ? "Нажмите кнопку, чтобы открыть страницу задач отдельным окном Chrome в вашем профиле и запустить 15-минутный отсчёт." : "Страница задач открыта в вашем Chrome. Остальные окна браузера сворачиваются до окончания отсчёта. Таймер отображается у края экрана.")
+                            Text(controller.accessPhase == .awaitingMorning ? "Нажмите кнопку, чтобы открыть страницу задач отдельным окном Chrome в вашем профиле и запустить 15-минутный отсчёт." : "Страница задач открыта в вашем Chrome. Остальные окна браузера сворачиваются до окончания отсчёта. Таймер находится в строке меню рядом со значком NightWatch.")
                                 .fixedSize(horizontal: false, vertical: true)
                             if let error = controller.morningError { Text(error).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
                             HStack {
@@ -82,9 +82,9 @@ struct Dashboard: View {
                 }
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
-                        Text("По 30 минут за ночь").font(.headline)
+                        Text(controller.isMorning ? "Утром — без лимита" : "По 30 минут за ночь").font(.headline)
                         Spacer()
-                        Text("Осталось").foregroundStyle(.secondary)
+                        Text(controller.isMorning ? "Доступ" : "Осталось").foregroundStyle(.secondary)
                     }
                     ForEach(Policy.timed) { rule in
                         HStack(spacing: 12) {
@@ -92,9 +92,9 @@ struct Dashboard: View {
                             Text(rule.name)
                             if controller.activeTimedID == rule.id { Image(systemName: "timer").foregroundStyle(.orange) }
                             Spacer()
-                            Text(clockText(controller.engine.ledger.remaining(rule.id)))
+                            Text(controller.isMorning ? "Без лимита" : clockText(controller.engine.ledger.remaining(rule.id)))
                                 .font(.system(.body, design: .monospaced).weight(.medium))
-                                .foregroundStyle(controller.engine.ledger.remaining(rule.id) <= 60 ? Color.red : Color.primary)
+                                .foregroundStyle(!controller.isMorning && controller.engine.ledger.remaining(rule.id) <= 60 ? Color.red : Color.primary)
                             Button { controller.open(rule) } label: { Image(systemName: "arrow.up.forward.app") }
                                 .buttonStyle(.borderless).help("Открыть \(rule.name)")
                                 .disabled(controller.enabled && controller.engine.blocked(rule.id, at: controller.now))
@@ -141,9 +141,6 @@ final class PassivePanel: NSPanel {
 
 @MainActor
 final class OverlayManager {
-    private var timerPanel: NSPanel?
-    private var timerLabel: NSTextField?
-    private var timerName: NSTextField?
     private var reminderPanel: NSPanel?
     private var shields: [NSPanel] = []
     private var shieldDismiss: DispatchWorkItem?
@@ -162,34 +159,6 @@ final class OverlayManager {
         p.isReleasedWhenClosed = false
         return p
     }
-    func showTimer(name: String, seconds: TimeInterval) {
-        if timerPanel == nil {
-            let p = panel(size: NSSize(width: 210, height: 78), level: .statusBar)
-            let bg = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 210, height: 78))
-            bg.material = .hudWindow
-            bg.state = .active
-            bg.wantsLayer = true
-            bg.layer?.cornerRadius = 12
-            let nameField = NSTextField(labelWithString: name)
-            nameField.font = .systemFont(ofSize: 13, weight: .medium)
-            nameField.frame = NSRect(x: 18, y: 48, width: 175, height: 18)
-            let timeField = NSTextField(labelWithString: clockText(seconds))
-            timeField.font = .monospacedDigitSystemFont(ofSize: 30, weight: .semibold)
-            timeField.frame = NSRect(x: 17, y: 9, width: 175, height: 38)
-            bg.addSubview(nameField); bg.addSubview(timeField)
-            p.contentView = bg
-            timerPanel = p; timerName = nameField; timerLabel = timeField
-        }
-        timerName?.stringValue = name
-        timerLabel?.stringValue = clockText(seconds)
-        timerLabel?.textColor = seconds <= 60 ? .systemRed : (seconds <= 300 ? .systemOrange : .labelColor)
-        timerPanel?.setAccessibilityLabel("\(name), осталось \(clockText(seconds))")
-        if let screen = NSScreen.main {
-            timerPanel?.setFrameOrigin(NSPoint(x: screen.visibleFrame.maxX - 226, y: screen.visibleFrame.minY + 18))
-        }
-        timerPanel?.orderFrontRegardless()
-    }
-    func hideTimer() { timerPanel?.orderOut(nil) }
     func showReminder(title: String, message: String, urgent: Bool) {
         reminderDismiss?.cancel()
         reminderPanel?.orderOut(nil)
@@ -224,7 +193,7 @@ final class OverlayManager {
     func hideAll() {
         shieldDismiss?.cancel(); reminderDismiss?.cancel()
         shields.forEach { $0.orderOut(nil) }; shields = []
-        timerPanel?.orderOut(nil); reminderPanel?.orderOut(nil)
+        reminderPanel?.orderOut(nil)
     }
 }
 

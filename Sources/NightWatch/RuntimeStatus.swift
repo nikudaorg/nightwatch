@@ -12,6 +12,8 @@ struct RuntimeStatus: Encodable {
     let privatePageConfigured: Bool
     let chromeTaskWindowVerified: Bool
     let morningError: String?
+    let timerLocation: String
+    let trayTimerActive: Bool
     let safetyError: String?
     let updatedAt: Date
 }
