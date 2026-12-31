@@ -20,6 +20,6 @@ No Hammerspoon or FocusMe dependency. No quitting other apps, administrator serv
 Implementation choice: Swift, AppKit and SwiftUI; no external dependencies. Minimum macOS 14.
 
 ## Safety
-Fail open when state cannot be saved or an app cannot be hidden. Preserve system UI, Finder and Ghostty as recovery routes. Do not enable enforcement until the user enables it in onboarding.
+Fail open globally when state cannot be saved or window inventory cannot be read. If one app cannot be hidden, fail open for that target, show its name, and retry after 30 seconds or by an explicit button while keeping other restrictions active. Confirm suppression from app/window observations; a fullscreen flag alone is not visibility. Preserve system UI, Finder and Ghostty as recovery routes. Do not enable enforcement until the user enables it in onboarding.
 
 Release builds use one private local code-signing identity, scoped user-domain code-signing trust, and a certificate-bound requirement. Secrets stay outside Git.

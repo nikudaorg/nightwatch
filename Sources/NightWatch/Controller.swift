@@ -14,6 +14,7 @@ final class Controller: ObservableObject {
     @Published var now = Date()
     @Published var accessPhase: AccessPhase = .unrestricted
     @Published var morningError: String?
+    @Published private(set) var hideFailures: [pid_t: String] = [:]
     @Published private(set) var trayTimer: TrayTimer?
     let store: LedgerStore
     var engine: UsageEngine
@@ -28,6 +29,7 @@ final class Controller: ObservableObject {
     private var exhaustionShown: Set<String> = []
     private var ui: OverlayManager?
     private let hider = AppHider()
+    private var hideRecovery = HideRecovery<pid_t>()
     private var visibleOwners: Set<pid_t> = []
     private var permissionCheckedAt = Date.distantPast
     private let ownID = Bundle.main.bundleIdentifier ?? "local.nightwatch.app"
@@ -85,6 +87,10 @@ final class Controller: ObservableObject {
                 accessPhase = .morningFocus
                 setTrayTimer(name: "Утренние задачи", remaining: morningRemaining)
             } else { setTrayTimer(name: "ChatGPT", remaining: 17 * 60 + 42) }
+            if CommandLine.arguments.contains("--demo-hide-error") {
+                engine.ledger.enabled = true
+                hideFailures = [123: "Google Chrome"]
+            }
             return
         }
         _ = persist()
@@ -222,6 +228,10 @@ final class Controller: ObservableObject {
             nightEntryHides = []
             if accessPhase == .unrestricted || !enabled { hider.reset() }
         }
+        if accessPhase == .unrestricted || !enabled {
+            hideFailures = [:]
+            hideRecovery = HideRecovery()
+        }
         let id = front?.bundleIdentifier
         let reminders = engine.sample(at: date, uptime: ProcessInfo.processInfo.systemUptime,
                                       activeApp: id, interactive: interactive && enabled && !enteredNight &&
@@ -251,6 +261,7 @@ final class Controller: ObservableObject {
                         hide(app, timedOnEntry: false)
                     } else {
                         hider.cancel(app.processIdentifier)
+                        clearHideFailure(app.processIdentifier)
                     }
                     continue
                 }
@@ -259,9 +270,12 @@ final class Controller: ObservableObject {
                     hide(app, timedOnEntry: nightEntryHides.contains(app.processIdentifier))
                 } else {
                     hider.cancel(app.processIdentifier)
+                    clearHideFailure(app.processIdentifier)
                 }
             }
             hider.retainApplications(restrictedPIDs)
+            hideRecovery.retain(restrictedPIDs)
+            hideFailures = hideFailures.filter { restrictedPIDs.contains($0.key) }
         }
         if enabled, interactive, accessPhase == .morningFocus {
             activeTimedID = nil
@@ -285,11 +299,33 @@ final class Controller: ObservableObject {
     }
     private func hide(_ app: NSRunningApplication, timedOnEntry: Bool) {
         guard enabled, !app.isTerminated else { return }
+        let pid = app.processIdentifier
+        let uptime = ProcessInfo.processInfo.systemUptime
+        guard hideRecovery.shouldAttempt(pid, at: uptime) else { return }
         let front = app.isActive
         let progress = hider.hide(app, visibleOwners: visibleOwners, verify: timedOnEntry)
-        if progress == .hidden { nightEntryHides.remove(app.processIdentifier) }
+        if progress == .hidden {
+            nightEntryHides.remove(pid)
+            clearHideFailure(pid)
+        }
         if progress == .failed {
-            failOpen("macOS не скрыла \(app.localizedName ?? "приложение") за 8 секунд. Проверьте разрешение «Универсальный доступ». Блокировка приостановлена.")
+            let name = app.localizedName ?? "Приложение"
+            let firstFailure = hideFailures[pid] == nil
+            hideFailures[pid] = name
+            hideRecovery.failed(pid, at: uptime)
+            // Store only boolean/count/error metadata, never titles or page URLs.
+            var diagnostic = hider.failureDiagnostic(for: app)
+            diagnostic["phase"] = accessPhase.rawValue
+            diagnostic["sourceRevision"] = Bundle.main.object(forInfoDictionaryKey: "NightWatchSourceRevision") as? String ?? "unknown"
+            if let data = try? JSONSerialization.data(withJSONObject: diagnostic) {
+                try? data.write(to: store.url.deletingLastPathComponent().appendingPathComponent("hiding-diagnostic.json"), options: .atomic)
+            }
+            hider.cancel(pid)
+            ui?.hideShields()
+            if firstFailure {
+                ui?.showReminder(title: "Не удалось скрыть \(name)",
+                                 message: "Остальные ограничения работают. NightWatch повторит попытку через 30 секунд. Повторить сейчас можно в его окне.", urgent: false)
+            }
             return
         }
         if front && progress == .pending {
@@ -303,6 +339,16 @@ final class Controller: ObservableObject {
            engine.ledger.remaining(id) <= 0, exhaustionShown.insert(id).inserted {
             pendingReminders.append(("\(app.localizedName ?? "Приложение"): время закончилось", "Приложение скрыто. Следующий лимит — в 01:00. Без ограничений — с 07:00.", true))
         }
+    }
+    private func clearHideFailure(_ pid: pid_t) {
+        if hideFailures[pid] != nil { hideFailures[pid] = nil }
+        hideRecovery.resolve(pid)
+    }
+    func retryHiding() {
+        hider.reset()
+        hideRecovery = HideRecovery()
+        // Keep the warning until an observation confirms recovery.
+        tick()
     }
     private func enqueue(_ reminder: Reminder) {
         if let id = reminder.appID {
@@ -335,6 +381,7 @@ final class Controller: ObservableObject {
                                    accessibilityGranted: accessibilityGranted, enforcementActive: enabled,
                                    interactive: interactive, privatePageConfigured: FileManager.default.fileExists(atPath: privateSettingsURL.path),
                                    chromeTaskWindowVerified: morningWindow.hasVerifiedTaskWindow, morningError: morningError,
+                                   degradedApplications: hideFailures.values.sorted(),
                                    timerLocation: "menuBar", trayTimerActive: trayTimer != nil,
                                    safetyError: safetyError, updatedAt: Date())
         guard let data = try? JSONEncoder().encode(status) else { return }

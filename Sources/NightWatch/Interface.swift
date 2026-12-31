@@ -20,8 +20,21 @@ struct Dashboard: View {
                     }
                     Spacer()
                     Label(controller.statusTitle,
-                          systemImage: controller.enabled ? "checkmark.circle.fill" : "pause.circle")
-                        .foregroundStyle(controller.enabled ? Color.green : Color.secondary)
+                          systemImage: controller.hideFailures.isEmpty ? (controller.enabled ? "checkmark.circle.fill" : "pause.circle") : "exclamationmark.triangle")
+                        .foregroundStyle(controller.hideFailures.isEmpty ? (controller.enabled ? Color.green : Color.secondary) : Color.orange)
+                }
+                if !controller.hideFailures.isEmpty {
+                    GroupBox {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Label("Не удалось скрыть приложение", systemImage: "exclamationmark.triangle").font(.headline)
+                            Text(controller.hideFailures.values.sorted().joined(separator: ", "))
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text("Остальные ограничения работают. Автоматическая повторная попытка — через 30 секунд.")
+                                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            Button("Повторить скрытие", action: controller.retryHiding)
+                                .disabled(controller.demo)
+                        }.padding(6).frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
                 if let error = controller.safetyError {
                     GroupBox {
@@ -191,9 +204,13 @@ final class OverlayManager {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
     }
     func hideAll() {
-        shieldDismiss?.cancel(); reminderDismiss?.cancel()
-        shields.forEach { $0.orderOut(nil) }; shields = []
+        hideShields()
+        reminderDismiss?.cancel()
         reminderPanel?.orderOut(nil)
+    }
+    func hideShields() {
+        shieldDismiss?.cancel()
+        shields.forEach { $0.orderOut(nil) }; shields = []
     }
 }
 

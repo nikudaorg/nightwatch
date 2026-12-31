@@ -213,6 +213,61 @@ final class PolicyTests {
         expectEqual(attempts.step(1, at: 308, appHidden: false, visibleWindows: true, fullScreenWindows: false).progress, .failed)
         expectEqual(attempts.step(1, at: 309, appHidden: false, visibleWindows: true, fullScreenWindows: false).progress, .failed)
     }
+    func testHiddenFullscreenFlagDoesNotCauseFalseTimeout() {
+        var attempt = HideAttempt(at: 0)
+        _ = attempt.step(at: 0, appHidden: false, visibleWindows: true, fullScreenWindows: true)
+        // macOS can retain fullscreen mode on another Space after app hiding.
+        let hidden = attempt.step(at: 1, appHidden: true, visibleWindows: false, fullScreenWindows: true)
+        expectEqual(hidden.progress, .pending)
+        expectFalse(hidden.exitFullScreen)
+        expectFalse(hidden.requestHide)
+        expectEqual(attempt.step(at: 1.3, appHidden: true, visibleWindows: false, fullScreenWindows: true).progress, .hidden)
+        expectEqual(attempt.step(at: 300, appHidden: true, visibleWindows: false, fullScreenWindows: true).progress, .hidden)
+    }
+    func testMinimizedFallbackRequiresObservedSuppression() {
+        var attempt = HideAttempt(at: 0)
+        expectEqual(attempt.step(at: 0, appHidden: false, visibleWindows: true, fullScreenWindows: false).progress, .pending)
+        expectEqual(attempt.step(at: 1, appHidden: false, visibleWindows: false, fullScreenWindows: false, windowsMinimized: true).progress, .pending)
+        expectEqual(attempt.step(at: 1.3, appHidden: false, visibleWindows: false, fullScreenWindows: false, windowsMinimized: true).progress, .hidden)
+        // A reopened window must be hidden again, even if an old flag says minimized.
+        let reopened = attempt.step(at: 1.4, appHidden: false, visibleWindows: true, fullScreenWindows: false, windowsMinimized: true)
+        expectEqual(reopened.progress, .pending)
+        expectTrue(reopened.requestHide)
+    }
+    func testVisibleWindowOverridesHiddenAndMinimizedFlags() {
+        var visible = HideAttempt(at: 0)
+        for time in [0.0, 1.0, 7.9] {
+            expectEqual(visible.step(at: time, appHidden: true, visibleWindows: true, fullScreenWindows: false, windowsMinimized: true).progress, .pending)
+        }
+        expectEqual(visible.step(at: 8, appHidden: true, visibleWindows: true, fullScreenWindows: false).progress, .failed)
+    }
+    func testFailedTargetDoesNotPauseOtherTargetsOrQuotas() {
+        var recovery = HideRecovery<String>()
+        let t = date("2026-12-18T02:00:00-08:00")
+        var e = engine(at: t)
+        recovery.failed("com.google.Chrome", at: 8)
+        expectFalse(recovery.shouldAttempt("com.google.Chrome", at: 8.1))
+        expectTrue(recovery.shouldAttempt("com.apple.Safari", at: 8.1))
+        expectTrue(e.blocked("com.apple.Safari", at: t))
+        expectTrue(e.ledger.enabled)
+        e.sample(at: t, uptime: 8, activeApp: chat, interactive: true)
+        e.sample(at: t.addingTimeInterval(10), uptime: 18, activeApp: chat, interactive: true)
+        expectEqual(e.ledger.remaining(chat), 1790)
+        expectFalse(recovery.shouldAttempt("com.google.Chrome", at: 37.9))
+        expectTrue(recovery.shouldAttempt("com.google.Chrome", at: 38))
+    }
+    func testHideRecoveryClearsOnSuccessRetryAndPolicyChange() {
+        var recovery = HideRecovery<Int>()
+        recovery.failed(1, at: 0); recovery.failed(2, at: 0)
+        recovery.resolve(1)
+        expectTrue(recovery.shouldAttempt(1, at: 1))
+        expectFalse(recovery.shouldAttempt(2, at: 1))
+        recovery.retain([])
+        expectTrue(recovery.shouldAttempt(2, at: 2))
+        recovery.failed(2, at: 3)
+        recovery = HideRecovery()
+        expectTrue(recovery.shouldAttempt(2, at: 3.1))
+    }
     func testRemovedRestrictionsAndSleepDiscardOnlyTheirAttempts() {
         var attempts = HideAttempts<Int>()
         for id in [1, 2] { _ = attempts.step(id, at: 0, appHidden: false, visibleWindows: true, fullScreenWindows: false) }
@@ -526,4 +581,14 @@ suite.testRemovedRestrictionsAndSleepDiscardOnlyTheirAttempts()
 print("PASS testRemovedRestrictionsAndSleepDiscardOnlyTheirAttempts")
 suite.testOtherChromeWindowFailurePreservesVerifiedTaskAndSchedule()
 print("PASS testOtherChromeWindowFailurePreservesVerifiedTaskAndSchedule")
-print("All 36 core checks passed.")
+suite.testHiddenFullscreenFlagDoesNotCauseFalseTimeout()
+print("PASS testHiddenFullscreenFlagDoesNotCauseFalseTimeout")
+suite.testMinimizedFallbackRequiresObservedSuppression()
+print("PASS testMinimizedFallbackRequiresObservedSuppression")
+suite.testVisibleWindowOverridesHiddenAndMinimizedFlags()
+print("PASS testVisibleWindowOverridesHiddenAndMinimizedFlags")
+suite.testFailedTargetDoesNotPauseOtherTargetsOrQuotas()
+print("PASS testFailedTargetDoesNotPauseOtherTargetsOrQuotas")
+suite.testHideRecoveryClearsOnSuccessRetryAndPolicyChange()
+print("PASS testHideRecoveryClearsOnSuccessRetryAndPolicyChange")
+print("All 41 core checks passed.")

@@ -17,10 +17,12 @@ public struct HideAttempts<Key: Hashable> {
     public mutating func cancel(_ key: Key) { values[key] = nil }
     public mutating func retain(_ keys: Set<Key>) { values = values.filter { keys.contains($0.key) } }
     public mutating func step(_ key: Key, at uptime: TimeInterval, appHidden: Bool,
-                              visibleWindows: Bool, fullScreenWindows: Bool) -> HideDecision {
+                              visibleWindows: Bool, fullScreenWindows: Bool,
+                              windowsMinimized: Bool = false) -> HideDecision {
         var attempt = values[key] ?? HideAttempt(at: uptime)
         let decision = attempt.step(at: uptime, appHidden: appHidden,
-                                    visibleWindows: visibleWindows, fullScreenWindows: fullScreenWindows)
+                                    visibleWindows: visibleWindows, fullScreenWindows: fullScreenWindows,
+                                    windowsMinimized: windowsMinimized)
         values[key] = decision.progress == .hidden ? nil : attempt
         return decision
     }
@@ -37,8 +39,13 @@ public struct HideAttempt: Sendable {
     public init(at uptime: TimeInterval) { startedAt = uptime }
 
     public mutating func step(at uptime: TimeInterval, appHidden: Bool,
-                              visibleWindows: Bool, fullScreenWindows: Bool) -> HideDecision {
-        if appHidden && !visibleWindows && !fullScreenWindows {
+                              visibleWindows: Bool, fullScreenWindows: Bool,
+                              windowsMinimized: Bool = false) -> HideDecision {
+        // Fullscreen is a window mode, not proof that its content is visible.
+        // Hidden apps can retain that flag on another Space. macOS may also keep
+        // isActive true after hiding until another app takes focus. The actual
+        // window inventory takes precedence over these mode/focus attributes.
+        if !visibleWindows && (appHidden || windowsMinimized) {
             lastObservedHiddenAt = uptime
             if hiddenSince == nil { hiddenSince = uptime }
             return HideDecision(progress: uptime - hiddenSince! >= 0.2 ? .hidden : .pending,
